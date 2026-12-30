@@ -1,24 +1,7 @@
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/5600341/27505816-c8bc37aa-587f-11e7-9a86-08a2d081a8b9.png" height="280px">
-  <p align="center">React renderer for creating PDF files on the browser and server<p>
-  <p align="center">
-    <a href="https://www.npmjs.com/package/@react-pdf/renderer">
-      <img src="https://img.shields.io/npm/v/@react-pdf/renderer?style=flat&colorA=000000&colorB=000000" />
-    </a>
-     <a href="https://opencollective.com/react-pdf">
-      <img src="https://img.shields.io/opencollective/all/react-pdf?style=flat&colorA=000000&colorB=000000" />
-    </a>
-    <a href="https://github.com/diegomura/react-pdf/blob/master/LICENSE">
-      <img src="https://img.shields.io/github/license/diegomura/react-pdf?style=flat&colorA=000000&colorB=000000" />
-    </a>
-    <a href="https://blockchain.com/btc/address/bc1qj223udztpmt5dck46dw0yap08yum63ht56h90v">
-      <img src="https://img.shields.io/badge/BTC-f5f5f5?style=flat&colorA=000000&colorB=000000" />
-    </a>
-     <a href="https://blockchain.com/eth/address/0x4e1DB76bA0858BbCAa4DD804418D0D9EcF77B1cC">
-      <img src="https://img.shields.io/badge/ETH-f5f5f5?style=flat&colorA=000000&colorB=000000" />
-    </a>
-  </p>
-</p>
+# @loopedautomation/react-pdf
+
+React renderer for creating PDF files on the browser and server. A faster,
+drop-in replacement for `@react-pdf/renderer`.
 
 ## About this fork
 
@@ -26,9 +9,8 @@ This is a fork of [diegomura/react-pdf](https://github.com/diegomura/react-pdf),
 based on its `@react-pdf/renderer` 4.9.2 release and published as
 `@loopedautomation/react-pdf`. It is a drop-in replacement: the components, the
 API and the types are the same, and the version number is that of the release it
-matches. It is not affiliated with the original project. For the documentation
-and ways to support the original's authors, go to
-[react-pdf.org](https://react-pdf.org).
+matches. It is not affiliated with the original project, whose documentation at
+[react-pdf.org](https://react-pdf.org) applies here too.
 
 What differs is speed. Flexbox layout, most text shaping, line breaking and PNG
 decoding run in WebAssembly written in
@@ -137,28 +119,14 @@ import ReactPDF from '@react-pdf/renderer';
 ReactPDF.render(<MyDocument />, `${__dirname}/example.pdf`);
 ```
 
-## Contributors
+## Credits
 
-This project exists thanks to all the people who contribute. Looking to contribute? Please check our [[contribute]](https://github.com/diegomura/react-pdf/blob/master/.github/CONTRIBUTING.md) document for more details about how to setup a development environment and submitting code.
-
-<a href="https://github.com/diegomura/react-pdf/blob/master/.github/CONTRIBUTING.md"><img src="https://opencollective.com/react-pdf/contributors.svg?width=890" /></a>
-
-## Sponsors
-
-Thank you to all our sponsors! [[Become a sponsors](https://opencollective.com/react-pdf#sponsors)]
-
-<a href="https://opencollective.com/react-pdf#sponsors" target="_blank"><img src="https://opencollective.com/react-pdf/sponsors.svg?width=890"></a>
-
-## Backers
-
-Thank you to all our backers! [[Become a backer](https://opencollective.com/react-pdf#backer)]
-
-<a href="https://opencollective.com/react-pdf#backers" target="_blank"><img src="https://opencollective.com/react-pdf/backers.svg?width=890"></a>
+react-pdf was created by [Diego Muracciole](https://github.com/diegomura) and is
+the work of [its contributors](https://github.com/diegomura/react-pdf/graphs/contributors).
+To support them, see [the original project](https://github.com/diegomura/react-pdf).
 
 ## License
 
-MIT © [Diego Muracciole](http://github.com/diegomura)
-
----
-
-[![](https://img.shields.io/npm/dt/@react-pdf/renderer.svg?style=flat)](https://www.npmjs.com/package/@react-pdf/renderer)
+MIT © [Diego Muracciole](https://github.com/diegomura). See [LICENSE](./LICENSE),
+and [NOTICE.md](./packages/react-pdf-blood/NOTICE.md) for the projects the
+WebAssembly is ported from.
