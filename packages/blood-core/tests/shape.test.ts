@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, no-underscore-dangle */
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import * as fontkit from 'fontkit';
 import { describe, expect, test } from 'vitest';
 
@@ -221,6 +222,7 @@ describe('shaping', () => {
     }
   });
 
+  /** Shapes random text both ways, up to the first run that comes out different. */
   const compare = (pair: any, seed: number, runs: number) => {
     const next = random(seed);
     const own = pair.plain.characterSet.filter((code: number) => code > 31);
@@ -231,8 +233,14 @@ describe('shaping', () => {
       const expected = describeRun(pair.plain, text, features);
       const actual = describeRun(pair.fast, text, features);
       const asked = { text, features };
-      expect({ asked, ...actual }).toEqual({ asked, ...expected });
+      if (!isDeepStrictEqual(actual, expected)) {
+        return {
+          actual: { asked, ...actual },
+          expected: { asked, ...expected },
+        };
+      }
     }
+    return { actual: null, expected: null };
   };
 
   test.each(files.filter((path) => !/\.woff2?$/.test(path)))(
@@ -245,7 +253,11 @@ describe('shaping', () => {
         } catch {
           // fontkit cannot open it either.
         }
-        if (pair) compare(pair, SEED + path.length, Math.ceil(RUNS / 3));
+        if (pair) {
+          const runs = Math.ceil(RUNS / 3);
+          const { actual, expected } = compare(pair, SEED + path.length, runs);
+          expect(actual).toEqual(expected);
+        }
       }
     },
   );
@@ -258,7 +270,8 @@ describe('shaping', () => {
       // fontkit cannot open it either.
     }
     if (!pair) return;
-    compare(pair, SEED + path.length, RUNS);
+    const { actual, expected } = compare(pair, SEED + path.length, RUNS);
+    expect(actual).toEqual(expected);
     // The first run of a script has fontkit plan it, so count from the second.
     describeRun(pair.fast, 'Total', undefined);
     const before = pair.countFallbacks();
