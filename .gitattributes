@@ -1,2 +1,7 @@
 packages/* linguist-vendored=false
 examples/* linguist-vendored=false
+
+# WebAssembly compiled from Blood, as base64
+packages/blood-core/src/wasm.ts linguist-generated
+packages/blood-core/src/shapeWasm.ts linguist-generated
+packages/blood-core/src/textWasm.ts linguist-generated
