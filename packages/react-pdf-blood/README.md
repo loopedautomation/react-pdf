@@ -1,4 +1,4 @@
-# @looped/react-pdf-blood
+# @loopedautomation/react-pdf
 
 A drop-in replacement for [`@react-pdf/renderer`](https://github.com/diegomura/react-pdf)
 4.9.2 that renders faster. It is a fork: the components, the API, the types and
@@ -27,7 +27,7 @@ Install it under the original's name and leave your code as it is:
 ```json
 {
   "dependencies": {
-    "@react-pdf/renderer": "npm:@looped/react-pdf-blood@4.9.2"
+    "@react-pdf/renderer": "npm:@loopedautomation/react-pdf@4.9.2"
   }
 }
 ```

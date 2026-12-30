@@ -20,14 +20,30 @@
   </p>
 </p>
 
+## About this fork
+
+This is a fork of [diegomura/react-pdf](https://github.com/diegomura/react-pdf),
+published as `@loopedautomation/react-pdf`. It is a drop-in replacement for
+`@react-pdf/renderer` 4.9.2: the components, the API and the types are the same.
+Layout, most text shaping, line breaking and PNG decoding run in WebAssembly
+written in [Blood](https://github.com/anomalyco/blood), which makes rendering
+faster. The rest is the original's JavaScript.
+
+See [the package's README](./packages/react-pdf-blood/README.md) for what runs
+where and how it differs from the original. It is not affiliated with the
+original project. For the original, its documentation and ways to support its
+authors, go to [react-pdf.org](https://react-pdf.org).
+
 ## Lost?
 
 This package is used to _create_ PDFs using React. If you wish to _display_ existing PDFs, you may be looking for [react-pdf](https://github.com/wojtekmaj/react-pdf).
 
 ## How to install
 
+Install it under the original's name, so your imports stay as they are:
+
 ```sh
-yarn add @react-pdf/renderer
+yarn add @react-pdf/renderer@npm:@loopedautomation/react-pdf
 ```
 
 ## How it works
