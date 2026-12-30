@@ -1,6 +1,11 @@
 import { isNil, matchPercent } from '@react-pdf/fns';
 import { Origin, SafeNode } from '../types';
 
+const CENTER = { value: 50, percent: 0.5 };
+
+const matchOrigin = (value: number | string | null) =>
+  value === '50%' ? CENTER : matchPercent(value);
+
 const getTransformStyle =
   (s: 'transformOriginX' | 'transformOriginY') => (node: SafeNode) =>
     isNil(node.style?.[s]) ? '50%' : node.style?.[s] ?? null;
@@ -18,8 +23,8 @@ const getOrigin = (node: SafeNode): Origin | null => {
   const transformOriginX = getTransformStyle('transformOriginX')(node);
   const transformOriginY = getTransformStyle('transformOriginY')(node);
 
-  const percentX = matchPercent(transformOriginX);
-  const percentY = matchPercent(transformOriginY);
+  const percentX = matchOrigin(transformOriginX);
+  const percentY = matchOrigin(transformOriginY);
 
   const offsetX = percentX ? width * percentX.percent : transformOriginX;
   const offsetY = percentY ? height * percentY.percent : transformOriginY;

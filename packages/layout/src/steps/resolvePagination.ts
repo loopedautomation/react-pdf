@@ -51,18 +51,9 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
 
   for (let i = 0; i < nodes.length; i += 1) {
     const child = nodes[i];
-    const futureNodes = nodes.slice(i + 1);
-    const futureFixedNodes = futureNodes.filter(isFixed);
-
     const nodeTop = getTop(child);
     const nodeHeight = child.box.height;
     const isOutside = height <= nodeTop;
-    const shouldBreak = shouldNodeBreak(
-      child,
-      futureNodes,
-      height,
-      currentChildren,
-    );
     const shouldSplit = height + SAFETY_THRESHOLD < nodeTop + nodeHeight;
     const canWrap = canNodeWrap(child);
     const fitsInsidePage = nodeHeight <= contentArea;
@@ -80,6 +71,8 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
       continue;
     }
 
+    const futureNodes = nodes.slice(i + 1);
+
     if (!fitsInsidePage && !canWrap) {
       currentChildren.push(child);
       nextChildren.push(...futureNodes);
@@ -87,7 +80,7 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
       break;
     }
 
-    if (shouldBreak) {
+    if (shouldNodeBreak(child, futureNodes, height, currentChildren)) {
       const box = Object.assign({}, child.box, { top: child.box.top - height });
       const props = Object.assign({}, child.props, {
         wrap: true,
@@ -95,7 +88,7 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
       });
       const next = Object.assign({}, child, { box, props });
 
-      currentChildren.push(...futureFixedNodes);
+      currentChildren.push(...futureNodes.filter(isFixed));
       nextChildren.push(next, ...futureNodes);
       break;
     }
@@ -108,7 +101,7 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
         // But if the current page is empty then we can just include the parent on the current page.
         // Fixed nodes don't count: they come back on every page, so moving the parent would repeat forever
         if (allFixed(currentChildren)) {
-          currentChildren.push(child, ...futureFixedNodes);
+          currentChildren.push(child, ...futureNodes.filter(isFixed));
           nextChildren.push(...futureNodes);
         } else {
           const box = Object.assign({}, child.box, {
@@ -116,7 +109,7 @@ const splitNodes = (height: number, contentArea: number, nodes: SafeNode[]) => {
           });
           const next = Object.assign({}, child, { box });
 
-          currentChildren.push(...futureFixedNodes);
+          currentChildren.push(...futureNodes.filter(isFixed));
           nextChildren.push(next, ...futureNodes);
         }
         break;

@@ -1,3 +1,5 @@
+import { getText } from '@react-pdf/blood-core';
+
 import bestFit from './bestFit';
 import knuthPlass from './knuthPlass';
 import slice from '../../attributedString/slice';
@@ -145,6 +147,34 @@ const getAttributes = (attributedString: AttributedString) => {
 };
 
 /**
+ * Find the nodes to break lines at. The text core does the same, faster.
+ *
+ * @param nodes
+ * @param availableWidths - Available widths
+ * @param tolerance
+ * @returns Node indices, starting with 0
+ */
+export const findBreaks = (
+  nodes: Node[],
+  availableWidths: number[],
+  tolerance: number,
+) => {
+  let breaks = knuthPlass(nodes, availableWidths, tolerance);
+
+  // Try again with a higher tolerance if the line breaking failed.
+  while (breaks.length === 0 && tolerance < TOLERANCE_LIMIT) {
+    tolerance += TOLERANCE_STEPS;
+    breaks = knuthPlass(nodes, availableWidths, tolerance);
+  }
+
+  if (breaks.length === 0 || (breaks.length === 1 && breaks[0] === 0)) {
+    breaks = bestFit(nodes, availableWidths);
+  }
+
+  return breaks;
+};
+
+/**
  * Performs Knuth & Plass line breaking algorithm
  * Fallbacks to best fit algorithm if latter not successful
  *
@@ -157,22 +187,14 @@ const linebreaker = (options: LayoutOptions) => {
    * @returns Attributed string
    */
   return (attributedString: AttributedString, availableWidths: number[]) => {
-    let tolerance = options.tolerance || 4;
+    const tolerance = options.tolerance || 4;
 
     const attributes = getAttributes(attributedString);
     const nodes = getNodes(attributedString, attributes, options);
 
-    let breaks = knuthPlass(nodes, availableWidths, tolerance);
-
-    // Try again with a higher tolerance if the line breaking failed.
-    while (breaks.length === 0 && tolerance < TOLERANCE_LIMIT) {
-      tolerance += TOLERANCE_STEPS;
-      breaks = knuthPlass(nodes, availableWidths, tolerance);
-    }
-
-    if (breaks.length === 0 || (breaks.length === 1 && breaks[0] === 0)) {
-      breaks = bestFit(nodes, availableWidths);
-    }
+    const breaks =
+      getText()?.break(nodes, availableWidths, tolerance) ??
+      findBreaks(nodes, availableWidths, tolerance);
 
     return breakLines(attributedString, nodes, breaks.slice(1));
   };

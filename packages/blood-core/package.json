@@ -1,0 +1,39 @@
+{
+  "name": "@react-pdf/blood-core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "react-pdf's native core, written in Blood and compiled to WebAssembly",
+  "homepage": "https://github.com/loopedautomation/react-pdf#readme",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "imports": {
+    "#load": {
+      "workerd": "./lib/load.workerd.js",
+      "default": "./lib/load.js"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/loopedautomation/react-pdf.git",
+    "directory": "packages/blood-core"
+  },
+  "scripts": {
+    "test": "vitest",
+    "build": "rimraf ./lib && rollup -c --forceExit",
+    "build:wasm": "node scripts/buildWasm.mjs",
+    "watch": "rimraf ./lib && rollup -c -w",
+    "typecheck": "tsc --noEmit"
+  },
+  "files": [
+    "lib",
+    "NOTICE.md"
+  ],
+  "dependencies": {
+    "unicode-properties": "^2.0.2"
+  },
+  "devDependencies": {
+    "fontkit": "^3.0.0",
+    "yoga-layout": "^3.2.1"
+  }
+}

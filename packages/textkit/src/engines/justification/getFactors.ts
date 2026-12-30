@@ -1,3 +1,5 @@
+import { GlyphKind } from '@react-pdf/blood-core';
+
 import isWhiteSpace from '../../glyph/isWhiteSpace';
 import { AttributedString, Glyph, LayoutOptions } from '../../types';
 import { Factor } from './types';
@@ -54,6 +56,43 @@ const getWhitespaceFactor = (direction: Direction, options: LayoutOptions) => {
   return direction === Direction.GROW
     ? Object.assign({}, EXPAND_WHITESPACE_FACTOR, expandWhitespaceFactor)
     : Object.assign({}, SHRINK_WHITESPACE_FACTOR, shrinkWhitespaceFactor);
+};
+
+/**
+ * Shares of the gap that letters and spaces take
+ *
+ * @param gap - Space to add, or to take away when negative
+ * @param options - Layout options
+ */
+export const getRules = (gap: number, options: LayoutOptions) => {
+  const direction = gap > 0 ? Direction.GROW : Direction.SHRINK;
+
+  return {
+    letters: getCharFactor(direction, options),
+    spaces: getWhitespaceFactor(direction, options),
+  };
+};
+
+/**
+ * Say what each glyph of a line is, for the text core
+ *
+ * @param line
+ */
+export const describeGlyphs = (line: AttributedString) => {
+  const kinds: number[] = [];
+
+  for (const { glyphs } of line.runs) {
+    for (let i = 0; i < glyphs.length; i += 1) {
+      let kind = 0;
+      if (isWhiteSpace(glyphs[i])) kind = GlyphKind.Space;
+      else if (glyphs[i].isMark) kind = GlyphKind.Mark;
+      if (i === 0) kind += GlyphKind.First;
+      if (i === glyphs.length - 1) kind += GlyphKind.Last;
+      kinds.push(kind);
+    }
+  }
+
+  return kinds;
 };
 
 const cloneFactor = (f: Factor): Factor => ({

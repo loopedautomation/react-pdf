@@ -1,5 +1,5 @@
 import { Transform } from '@react-pdf/stylesheet';
-import { YogaNode } from 'yoga-layout/load';
+import { YogaNode } from '@react-pdf/blood-core';
 import type { SafeNode } from './node';
 import { SafeClipPathNode } from './clip-path';
 import { SafeLinearGradientNode } from './linear-gradient';

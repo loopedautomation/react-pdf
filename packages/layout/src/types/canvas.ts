@@ -1,7 +1,7 @@
 import * as P from '@react-pdf/primitives';
 import { SafeStyle, StyleProp } from '@react-pdf/stylesheet';
 
-import { YogaNode } from 'yoga-layout/load';
+import { YogaNode } from '@react-pdf/blood-core';
 
 import { Box, NodeProps, Origin } from './base';
 

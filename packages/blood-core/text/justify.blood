@@ -1,0 +1,105 @@
+// Justification: a port of @react-pdf/textkit's version of Apple's algorithm.
+// Copyright (c) Devon Govett and Diego Muracciole. MIT licensed; see NOTICE.md.
+namespace textcore
+
+const SPACE: u32 = 1
+const IS_MARK: u32 = 2
+const FIRST: u32 = 4
+const LAST: u32 = 8
+
+const PRIORITIES: u64 = 4
+
+priv fn size(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// Spreads `gap` over the glyphs of a line. `glyphs` says what each is. `rules` holds, for letters
+/// and then for spaces, the share before and after a glyph, its priority and whether it is
+/// unconstrained. `sums` is room for eight numbers. `factors` is room for four per glyph.
+/// Writes what to add to each advance.
+@export("text_justify")
+pub fn text_justify(
+    glyphs: [u32], rules: [f64], mut factors: [f64], mut sums: [f64], mut out: [f64], gap: f64,
+) {
+    let count: u64 = glyphs.len()
+    for i in 0..count {
+        let glyph: u32 = glyphs[i]
+        let at: u64 = i * 4
+        if glyph & SPACE != 0 {
+            for k in 0..4 { factors[at + k] = rules[4 + k] }
+            if glyph & LAST != 0 {
+                factors[at] = 0.0
+                if glyph & FIRST == 0 { factors[at - 3] = 0.0 }
+            }
+        } else if glyph & IS_MARK != 0 && glyph & FIRST == 0 {
+            for k in 1..4 { factors[at + k] = factors[at - 4 + k] }
+            factors[at] = 0.0
+            factors[at - 3] = 0.0
+        } else {
+            for k in 0..4 { factors[at + k] = rules[k] }
+        }
+    }
+    factors[0] = 0.0
+    factors[count * 4 - 3] = 0.0
+
+    // What each priority can take, then what the unconstrained glyphs of each can.
+    for i in 0..8 { sums[i] = 0.0 }
+    let total: f64 = 0.0
+    for i in 0..count {
+        let sum: f64 = factors[i * 4] + factors[i * 4 + 1]
+        let priority: u64 = factors[i * 4 + 2].to_u64()
+        total = total + sum
+        sums[priority] = sums[priority] + sum
+        if factors[i * 4 + 3] != 0.0 { sums[PRIORITIES + priority] = sums[PRIORITIES + priority] + sum }
+    }
+
+    let highest: u64 = PRIORITIES
+    let highest_sum: f64 = 0.0
+    let left: f64 = gap
+    let priority: u64 = 0
+    while priority < PRIORITIES {
+        let sum: f64 = sums[priority]
+        if sum != 0.0 {
+            if highest == PRIORITIES {
+                highest = priority
+                highest_sum = sum
+            }
+            if size(left) <= size(sum) {
+                sums[priority] = left / sum
+                sums[PRIORITIES + priority] = 0.0
+                left = 0.0
+                break
+            }
+            sums[priority] = 1.0
+            left = left - sum
+            if sums[PRIORITIES + priority] != 0.0 {
+                sums[PRIORITIES + priority] = left / sums[PRIORITIES + priority]
+                left = 0.0
+                break
+            }
+        }
+        priority += 1
+    }
+    let rest: u64 = priority + 1
+    while rest < PRIORITIES {
+        sums[rest] = 0.0
+        sums[PRIORITIES + rest] = 0.0
+        rest += 1
+    }
+    if left > 0.0 && highest < PRIORITIES {
+        sums[highest] = (highest_sum + (gap - total)) / highest_sum
+    }
+
+    for i in 0..count {
+        let own: u64 = factors[i * 4 + 2].to_u64()
+        let after: f64 = factors[i * 4 + 1]
+        let distance: f64 = after * sums[own]
+        let more: bool = i + 1 < count
+        if more { distance = distance + factors[i * 4 + 4] * sums[factors[i * 4 + 6].to_u64()] }
+        if factors[i * 4 + 3] != 0.0 {
+            distance = distance + after * sums[PRIORITIES + own]
+            if more {
+                distance = distance + factors[i * 4 + 4] * sums[PRIORITIES + factors[i * 4 + 6].to_u64()]
+            }
+        }
+        out[i] = distance
+    }
+}

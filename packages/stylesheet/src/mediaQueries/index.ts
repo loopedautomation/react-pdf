@@ -10,13 +10,21 @@ import { Container, Style } from '../types';
  * @returns Resolved style object
  */
 const resolveMediaQueries = (container: Container, style: Style): Style => {
-  return Object.entries(style).reduce<Style>((acc, [key, value]) => {
-    if (key.startsWith('@media')) {
-      return { ...acc, ...matchMedia({ [key]: value }, container) };
-    }
+  const keys = Object.keys(style);
 
-    return { ...acc, [key]: value };
-  }, {} as Style);
+  if (!keys.some((key) => key.startsWith('@media'))) return style;
+
+  const result: Style = {};
+
+  for (const key of keys) {
+    if (key.startsWith('@media')) {
+      Object.assign(result, matchMedia({ [key]: style[key] }, container));
+    } else {
+      result[key] = style[key];
+    }
+  }
+
+  return result;
 };
 
 export default resolveMediaQueries;

@@ -1,6 +1,8 @@
 import { SafeNode } from '../types';
 import setYogaValue from './setYogaValue';
 
+const setValue = setYogaValue('flexGrow');
+
 /**
  * Set flex grow attribute to node's Yoga instance
  *
@@ -8,7 +10,7 @@ import setYogaValue from './setYogaValue';
  * @returns Node instance wrapper
  */
 const setFlexGrow = (value?: number | null) => (node: SafeNode) => {
-  return setYogaValue('flexGrow')(value || 0)(node);
+  return setValue(value || 0)(node);
 };
 
 export default setFlexGrow;

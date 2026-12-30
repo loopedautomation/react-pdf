@@ -1,17 +1,17 @@
-import { type Yoga, loadYoga as yogaLoadYoga } from 'yoga-layout/load';
+import { Config, loadFlex, loadText } from '@react-pdf/blood-core';
 
-let instancePromise: Promise<Yoga>;
+const config = new Config();
 
+config.setPointScaleFactor(0);
+
+/**
+ * Loads the flexbox engine, which keeps Yoga's node API and its results, and
+ * the core that texts are laid out and written with.
+ */
 export const loadYoga = async () => {
-  // Yoga WASM binaries must be asynchronously compiled and loaded
-  // to prevent Event emitter memory leak warnings, Yoga must be loaded only once
-  const instance = await (instancePromise ??= yogaLoadYoga());
+  const [{ Node }] = await Promise.all([loadFlex(), loadText()]);
 
-  const config = instance.Config.create();
-
-  config.setPointScaleFactor(0);
-
-  const node = { create: () => instance.Node.createWithConfig(config) };
+  const node = { create: () => new Node(config) };
 
   return { node };
 };

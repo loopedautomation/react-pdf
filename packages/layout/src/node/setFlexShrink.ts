@@ -1,6 +1,8 @@
 import { SafeNode } from '../types';
 import setYogaValue from './setYogaValue';
 
+const setValue = setYogaValue('flexShrink');
+
 /**
  * Set flex shrink attribute to node's Yoga instance
  *
@@ -8,7 +10,7 @@ import setYogaValue from './setYogaValue';
  * @returns Node instance wrapper
  */
 const setFlexShrink = (value?: string | number | null) => (node: SafeNode) => {
-  return setYogaValue('flexShrink')(value ?? 1)(node);
+  return setValue(value ?? 1)(node);
 };
 
 export default setFlexShrink;

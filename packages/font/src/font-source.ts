@@ -1,5 +1,6 @@
 import isUrl from 'is-url';
 import * as fontkit from 'fontkit';
+import { loadShaper } from '@react-pdf/blood-core';
 
 import { Font, FontSourceOptions, FontStyle, RemoteOptions } from './types';
 import StandardFont, { STANDARD_FONTS } from './standard-font';
@@ -16,6 +17,15 @@ const fetchFont = async (src: string, options: RemoteOptions) => {
   const data = await response.arrayBuffer();
 
   return new Uint8Array(data);
+};
+
+/**
+ * Make a font shape text in the native core. The results are the same, so a
+ * place that cannot run WebAssembly just keeps fontkit's own shaping.
+ */
+const accelerate = async (font: Font) => {
+  const shaper = await loadShaper().catch(() => null);
+  shaper?.(font);
 };
 
 const isDataUrl = (dataUrl: string) => {
@@ -81,6 +91,8 @@ class FontSource {
     if (data && 'fonts' in data) {
       throw new Error('Font collection is not supported');
     }
+
+    if (data && !(data instanceof StandardFont)) await accelerate(data);
 
     this.data = data;
   }

@@ -1,4 +1,5 @@
 export default [
+  'packages/blood-core',
   'packages/fns',
   'packages/font',
   'packages/image',

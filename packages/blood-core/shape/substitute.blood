@@ -1,0 +1,213 @@
+// OpenType shaping: a port of fontkit v3's GSUBProcessor.js.
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace shapecore
+
+/// Fills in the records of a run of which only the ids, code points and what is said about them
+/// are set.
+@overflow(wrap)
+priv fn prepare(t: [u8], mut g: [u32], s: Shape) {
+    for i in 0..s.count {
+        let at: u64 = i * STRIDE
+        for slot in LIGATURE..TEXT { g[at + slot] = 0 }
+        g[at + FEATURES] = g[at + FEATURES] | EVERY
+        set_id(t, mut g, s, at, g[at + ID].to_u64())
+    }
+}
+
+@overflow(wrap)
+priv fn remove(mut g: [u32], mut s: Shape, i: u64) {
+    s.count -= 1
+    for slot in i * STRIDE..s.count * STRIDE { g[slot] = g[slot + STRIDE] }
+}
+
+/// Makes room for `extra` glyphs before glyph `i`.
+@overflow(wrap)
+priv fn insert(mut g: [u32], mut s: Shape, i: u64, extra: u64) {
+    assert s.count + extra <= s.capacity
+    let slot: u64 = s.count * STRIDE
+    while slot > i * STRIDE {
+        slot -= 1
+        g[slot + extra * STRIDE] = g[slot]
+    }
+    s.count += extra
+}
+
+@overflow(wrap)
+priv fn expand(t: [u8], mut g: [u32], mut s: Shape, sequence: u64) {
+    let i: u64 = s.index.to_u64()
+    let count: u64 = u16_at(t, sequence)
+    if count == 0 {
+        remove(mut g, mut s, i)
+        s.index -= 1
+        return
+    }
+    let at: u64 = i * STRIDE
+    set_id(t, mut g, s, at, u16_at(t, sequence + 2))
+    g[at + COMPONENT] = 1
+    insert(mut g, mut s, i + 1, count - 1)
+    for k in 1..count {
+        let next: u64 = at + k * STRIDE
+        for slot in LIGATURE..STRIDE { g[next + slot] = 0 }
+        g[next + FEATURES] = g[at + FEATURES]
+        set_id(t, mut g, s, next, u16_at(t, sequence + 2 + k * 2))
+        g[next + COMPONENT] = (k + 1).to_u32()
+    }
+    s.index += count.to_i64() - 1
+}
+
+/// A ligature component as fontkit counts it: 1 when there is none.
+@overflow(wrap)
+priv fn component(g: [u32], at: u64, limit: u32) -> u32 {
+    let raw: u32 = g[at + COMPONENT]
+    let value: u32 = if raw <= 1 { 1 } else { raw - 1 }
+    if value < limit { value } else { limit }
+}
+
+/// Lists the glyphs that follow the current one if they are `count` given components.
+/// They go in free slots after the code points.
+@overflow(wrap)
+priv fn find_components(t: [u8], mut g: [u32], s: Shape, components: u64, count: u64) -> bool {
+    let at: Shape = s.clone()
+    for i in 0..count {
+        step(t, g, mut at, 1)
+        if !present(at, at.index) || current(g, at) != u16_at(t, components + i * 2) { return false }
+        if g[at.index.to_u64() * STRIDE + FEATURES] & s.feature == 0 { return false }
+        g[s.text_end + i] = at.index.to_u32()
+    }
+    true
+}
+
+/// Replaces the current glyph and the `count` listed after the code points by a ligature.
+@overflow(wrap)
+priv fn join(t: [u8], mut g: [u32], mut s: Shape, id: u64, count: u64) {
+    let first: u64 = s.index.to_u64()
+    let at: u64 = first * STRIDE
+    let matched: u64 = s.text_end
+
+    // The code points of all parts, after the list of matches.
+    let text: u64 = matched + count
+    let end: u64 = text
+    for k in 0..count + 1 {
+        let part: u64 = if k == 0 { at } else { g[matched + k - 1].to_u64() * STRIDE }
+        let from: u64 = g[part + TEXT].to_u64()
+        for c in 0..g[part + LENGTH].to_u64() {
+            g[end] = g[from + c]
+            end += 1
+        }
+    }
+    s.text_end = end
+
+    let marks: bool = g[at + KIND] & MARK != 0
+    for k in 0..count {
+        if g[g[matched + k].to_u64() * STRIDE + KIND] & MARK == 0 { marks = false }
+    }
+    let ligature: u32 = 0
+    if !marks {
+        ligature = s.next_ligature
+        s.next_ligature += 1
+    }
+
+    // Marks between the parts now belong to a component of the new ligature.
+    let last: u32 = g[at + LIGATURE]
+    let last_length: u32 = g[at + LENGTH]
+    let total: u32 = last_length
+    let i: u64 = first + 1
+    for k in 0..count {
+        let part: u64 = g[matched + k].to_u64()
+        if marks {
+            i = part
+        } else {
+            while i < part {
+                let skipped: u64 = i * STRIDE
+                g[skipped + LIGATURE] = ligature
+                g[skipped + COMPONENT] = total - last_length + component(g, skipped, last_length) + 1
+                i += 1
+            }
+        }
+        last = g[i * STRIDE + LIGATURE]
+        last_length = g[i * STRIDE + LENGTH]
+        total += last_length
+        i += 1
+    }
+    if last != 0 && !marks {
+        while i < s.count && g[i * STRIDE + LIGATURE] == last {
+            let after: u64 = i * STRIDE
+            g[after + COMPONENT] = total - last_length + component(g, after, last_length) + 1
+            i += 1
+        }
+    }
+
+    let k: u64 = count
+    while k > 0 {
+        k -= 1
+        remove(mut g, mut s, g[matched + k].to_u64())
+    }
+    g[at + LIGATURE] = ligature
+    g[at + COMPONENT] = 0
+    g[at + TEXT] = text.to_u32()
+    g[at + LENGTH] = (end - text).to_u32()
+    set_id(t, mut g, s, at, id)
+}
+
+@overflow(wrap)
+priv fn ligate(t: [u8], mut g: [u32], mut s: Shape, set: u64) -> bool {
+    for i in 0..u16_at(t, set) {
+        let ligature: u64 = entry(t, set, set, i)
+        let count: u64 = rest(u16_at(t, ligature + 2))
+        if find_components(t, mut g, s, ligature + 4, count) {
+            join(t, mut g, mut s, u16_at(t, ligature), count)
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a reverse chained substitution applies. fontkit reads what comes before the glyph
+/// in the order the font lists it, so this does too.
+@overflow(wrap)
+priv fn reverse_replacement(t: [u8], g: [u32], s: Shape, sub: u64, index: u64) -> u64 {
+    let before: Sequence = Sequence { how: .Coverages, base: sub, first: sub + 6, count: u16_at(t, sub + 4) }
+    let after_at: u64 = before.first + before.count * 2
+    let after: Sequence = Sequence { how: .Coverages, base: sub, first: after_at + 2, count: u16_at(t, after_at) }
+    if !matches(t, g, s, 0 - before.count.to_i64(), before, false) || !matches(t, g, s, 1, after, false) {
+        return NONE
+    }
+    let glyphs: u64 = after.first + after.count * 2
+    assert index < u16_at(t, glyphs)
+    u16_at(t, glyphs + 2 + index * 2)
+}
+
+@overflow(wrap)
+priv fn substitute(t: [u8], mut g: [u32], mut s: Shape, kind: u64, sub: u64) -> bool {
+    assert kind >= 1 && kind <= 8
+    let at: u64 = record(s, s.index)
+    let id: u64 = g[at + ID].to_u64()
+    let index: u64 = covered(t, follow(t, sub, sub + 2), id)
+    if index == NONE { return false }
+    if kind == 1 && u16_at(t, sub) == 1 {
+        set_id(t, mut g, s, at, (id + u16_at(t, sub + 4)) & 65535)
+        return true
+    }
+    if kind == 1 {
+        assert index < u16_at(t, sub + 4)
+        set_id(t, mut g, s, at, u16_at(t, sub + 6 + index * 2))
+        return true
+    }
+    if kind == 8 {
+        let replacement: u64 = reverse_replacement(t, g, s, sub, index)
+        if replacement == NONE { return false }
+        set_id(t, mut g, s, at, replacement)
+        return true
+    }
+    let set: u64 = entry(t, sub, sub + 4, index)
+    if kind == 4 { return ligate(t, mut g, mut s, set) }
+    if kind == 2 {
+        expand(t, mut g, mut s, set)
+        return true
+    }
+    let count: u64 = u16_at(t, set)
+    assert count > 0
+    let choice: u64 = if s.alternate < count { s.alternate } else { 0 }
+    set_id(t, mut g, s, at, u16_at(t, set + 2 + choice * 2))
+    true
+}

@@ -1,0 +1,122 @@
+// Which form of a letter cursive scripts use: a port of fontkit v3's ArabicShaper.js,
+// whose state machine comes from HarfBuzz.
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace shapecore
+
+// Features that only some glyphs of a run have, one bit each. Keep in step with src/shape.ts.
+const EVERY: u32 = 1
+const FORMS: u32 = 254 // isol, fina, fin2, fin3, medi, med2 and init, from bit 1 on
+const FRAC: u32 = 256
+const NUMR: u32 = 512
+const DNOM: u32 = 1024
+
+// What the caller says about a glyph's character, in the same slot.
+const DIGIT: u32 = 65536
+const TRANSPARENT: u32 = 131072
+
+const FRACTION_SLASH: u32 = 8260
+
+/// First and last character of every range in ArabicShaping.txt, and the joining class of each.
+const JOINING_RANGES: u64 = 108
+const JOINING: [u16; 216] = [
+    1536, 1541, 1544, 1544, 1547, 1547, 1568, 1568, 1569, 1569, 1570, 1573, 1574, 1574,
+    1575, 1575, 1576, 1576, 1577, 1577, 1578, 1582, 1583, 1586, 1587, 1607, 1608, 1608,
+    1609, 1610, 1646, 1647, 1649, 1651, 1652, 1652, 1653, 1655, 1656, 1671, 1672, 1689,
+    1690, 1727, 1728, 1728, 1729, 1730, 1731, 1739, 1740, 1740, 1741, 1741, 1742, 1742,
+    1743, 1743, 1744, 1745, 1746, 1747, 1749, 1749, 1757, 1757, 1774, 1775, 1786, 1788,
+    1791, 1791, 1807, 1807, 1808, 1808, 1810, 1812, 1813, 1814, 1815, 1817, 1818, 1821,
+    1822, 1822, 1823, 1831, 1832, 1832, 1833, 1833, 1834, 1834, 1835, 1835, 1836, 1836,
+    1837, 1838, 1839, 1839, 1869, 1869, 1870, 1880, 1881, 1883, 1884, 1898, 1899, 1900,
+    1901, 1904, 1905, 1905, 1906, 1906, 1907, 1908, 1909, 1911, 1912, 1913, 1914, 1919,
+    1994, 2026, 2042, 2042, 2112, 2112, 2113, 2117, 2118, 2119, 2120, 2120, 2121, 2121,
+    2122, 2131, 2132, 2132, 2133, 2133, 2134, 2136, 2144, 2144, 2145, 2145, 2146, 2149,
+    2150, 2150, 2151, 2151, 2152, 2152, 2153, 2154, 2208, 2217, 2218, 2220, 2221, 2221,
+    2222, 2222, 2223, 2224, 2225, 2226, 2227, 2228, 2230, 2232, 2233, 2233, 2234, 2237,
+    2274, 2274, 6150, 6150, 6151, 6151, 6154, 6154, 6158, 6158, 6176, 6264, 6272, 6276,
+    6277, 6278, 6279, 6312, 6314, 6314, 8204, 8204, 8205, 8205, 8239, 8239, 8294, 8297,
+    43072, 43121, 43122, 43122, 43123, 43123,
+]
+const JOINING_CLASSES: [u8; 108] = [
+    0, 0, 0, 3, 0, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 3, 2, 0, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 2, 0, 2, 3, 3, 6, 4, 3, 5, 2, 3, 2, 3, 2, 3, 5, 3,
+    2, 3, 5, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 3, 3, 2, 3, 2, 3, 2, 3, 2,
+    3, 0, 3, 0, 3, 0, 2, 3, 2, 3, 2, 0, 2, 3, 2, 3, 3, 2, 3, 0, 0, 3, 3, 0,
+    3, 0, 6, 3, 3, 0, 3, 0, 0, 3, 1, 0,
+]
+
+/// For every state and joining class: the form of the letter before, the form of this one, and
+/// the next state.
+const JOINING_STATES: [u8; 126] = [
+    0, 0, 0, 0, 2, 2, 0, 2, 1, 0, 2, 2, 0, 2, 1, 0, 2, 6,
+    0, 0, 0, 0, 2, 2, 0, 2, 1, 0, 2, 2, 0, 8, 5, 0, 2, 6,
+    0, 0, 0, 0, 2, 2, 128, 4, 1, 128, 4, 3, 128, 4, 4, 128, 4, 6,
+    0, 0, 0, 0, 2, 2, 32, 4, 1, 32, 4, 3, 32, 4, 4, 32, 4, 6,
+    0, 0, 0, 0, 2, 2, 64, 2, 1, 64, 2, 2, 64, 8, 5, 64, 2, 6,
+    0, 0, 0, 0, 2, 2, 2, 2, 1, 2, 2, 2, 2, 8, 5, 2, 2, 6,
+    0, 0, 0, 0, 2, 2, 0, 2, 1, 0, 2, 2, 0, 16, 5, 0, 2, 6,
+]
+
+const SEE_THROUGH: u64 = 6
+
+@overflow(wrap)
+priv fn joining_class(code: u32, facts: u32) -> u64 {
+    let low: u64 = 0
+    let high: u64 = JOINING_RANGES
+    while low < high {
+        let middle: u64 = (low + high) >> 1
+        if code < JOINING[middle * 2].to_u32() {
+            high = middle
+        } else if code <= JOINING[middle * 2 + 1].to_u32() {
+            return JOINING_CLASSES[middle].to_u64()
+        } else {
+            low = middle + 1
+        }
+    }
+    if facts & TRANSPARENT != 0 { SEE_THROUGH } else { 0 }
+}
+
+/// Gives every letter the form that goes with its neighbours.
+@overflow(wrap)
+priv fn assign_forms(mut g: [u32], count: u64) {
+    let state: u64 = 0
+    let before: u64 = NONE
+    for i in 0..count {
+        let at: u64 = i * STRIDE
+        let class: u64 = joining_class(g[g[at + TEXT].to_u64()], g[at + FEATURES])
+        if class == SEE_THROUGH { continue }
+        let entry_at: u64 = (state * 6 + class) * 3
+        let form: u32 = JOINING_STATES[entry_at].to_u32()
+        if form != 0 && before != NONE {
+            g[before + FEATURES] = g[before + FEATURES] & (4294967295 - FORMS) | form
+        }
+        g[at + FEATURES] = g[at + FEATURES] | JOINING_STATES[entry_at + 1].to_u32()
+        state = JOINING_STATES[entry_at + 2].to_u64()
+        before = at
+    }
+}
+
+priv fn is_digit(g: [u32], i: u64) -> bool { g[i * STRIDE + FEATURES] & DIGIT != 0 }
+
+/// Marks the digits around fraction slashes.
+@overflow(wrap)
+priv fn assign_fractions(mut g: [u32], count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let at: u64 = i * STRIDE
+        if g[g[at + TEXT].to_u64()] == FRACTION_SLASH {
+            let start: u64 = i
+            while start > 0 && is_digit(g, start - 1) {
+                start -= 1
+                g[start * STRIDE + FEATURES] = g[start * STRIDE + FEATURES] | NUMR | FRAC
+            }
+            i += 1
+            while i < count && is_digit(g, i) {
+                g[i * STRIDE + FEATURES] = g[i * STRIDE + FEATURES] | DNOM | FRAC
+                i += 1
+            }
+            g[at + FEATURES] = g[at + FEATURES] | FRAC
+        } else {
+            i += 1
+        }
+    }
+}

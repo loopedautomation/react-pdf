@@ -23,6 +23,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@react-pdf/blood-core": "0.1.0",
     "@react-pdf/types": "^2.15.0",
     "@types/fontkit": "^2.0.7",
     "fontkit": "^3.0.0",

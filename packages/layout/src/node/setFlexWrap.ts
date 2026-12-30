@@ -1,4 +1,4 @@
-import * as Yoga from 'yoga-layout/load';
+import * as Yoga from '@react-pdf/blood-core';
 import { SafeNode } from '../types';
 
 const FLEX_WRAP = {

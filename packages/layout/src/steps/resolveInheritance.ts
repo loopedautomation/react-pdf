@@ -4,8 +4,6 @@ import { SafeStyle } from '@react-pdf/stylesheet';
 
 import { SafeNode } from '../types';
 
-type StyleKey = keyof SafeStyle;
-
 const BASE_INHERITABLE_PROPERTIES = [
   'color',
   'fontFamily',
@@ -34,33 +32,19 @@ const isSvg = isType(P.Svg);
 
 const isText = isType(P.Text);
 
-// Merge style values
-const mergeValues = <K extends StyleKey>(
-  styleName: K,
-  value: SafeStyle[K],
-  inheritedValue: SafeStyle[K],
-) => {
-  switch (styleName) {
-    case 'textDecoration': {
-      // merge not none and not false textDecoration values to one rule
-      return [inheritedValue, value].filter((v) => v && v !== 'none').join(' ');
-    }
-    default:
-      return value;
-  }
-};
-
 // Merge inherited and node styles
 const merge = (inheritedStyles: SafeStyle, style: SafeStyle): SafeStyle => {
-  const mergedStyles = { ...inheritedStyles };
+  const mergedStyles = Object.assign({}, inheritedStyles, style);
 
-  Object.entries(style).forEach(([styleName, value]) => {
-    mergedStyles[styleName] = mergeValues(
-      styleName as StyleKey,
-      value,
-      inheritedStyles[styleName],
-    );
-  });
+  if (Object.hasOwn(style, 'textDecoration')) {
+    // merge not none and not false textDecoration values to one rule
+    mergedStyles.textDecoration = [
+      inheritedStyles.textDecoration,
+      style.textDecoration,
+    ]
+      .filter((v) => v && v !== 'none')
+      .join(' ') as SafeStyle['textDecoration'];
+  }
 
   return mergedStyles;
 };

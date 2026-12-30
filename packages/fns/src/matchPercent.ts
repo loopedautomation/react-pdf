@@ -17,6 +17,10 @@ const PERCENT_REGEX = /(-?\d+\.?\d*)%/;
  * @returns Object with value and percent, or null if not a valid percentage
  */
 const matchPercent = (value: string | number | null): PercentMatch | null => {
+  // Numbers never carry a percent sign, and most strings don't either
+  if (typeof value === 'number') return null;
+  if (typeof value === 'string' && !value.includes('%')) return null;
+
   const match = PERCENT_REGEX.exec(`${value}`);
 
   if (match) {

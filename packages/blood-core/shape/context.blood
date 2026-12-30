@@ -1,0 +1,248 @@
+// OpenType shaping: a port of the contextual lookups of fontkit v3 (OTProcessor.js).
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace shapecore
+
+/// What a sequence in a rule lists: glyph ids, classes, or offsets of coverage tables.
+@derive(Copy, Eq)
+enum Match { Glyphs, Classes, Coverages }
+
+/// A sequence of `count` 16-bit entries. `base` is its class table, or what its offsets are from.
+@derive(Copy)
+struct Sequence {
+    how: Match
+    base: u64
+    first: u64
+    count: u64
+}
+
+/// Whether the glyphs from `start` on, relative to the current one, are the ones listed.
+@overflow(wrap)
+priv fn matches(t: [u8], g: [u32], s: Shape, start: i64, seq: Sequence, reversed: bool) -> bool {
+    if seq.count == 0 { return true }
+    let at: Shape = s.clone()
+    advance(t, g, mut at, start)
+    for i in 0..seq.count {
+        if !present(at, at.index) { return false }
+        let id: u64 = current(g, at)
+        let slot: u64 = if reversed { seq.count - 1 - i } else { i }
+        let wanted: u64 = u16_at(t, seq.first + slot * 2)
+        let same: bool = match seq.how {
+            .Glyphs => wanted == id,
+            .Classes => class_of(t, seq.base, id) == wanted,
+            .Coverages => {
+                assert wanted != 0
+                covered(t, seq.base + wanted, id) != NONE
+            },
+        }
+        if !same { return false }
+        step(t, g, mut at, 1)
+    }
+    true
+}
+
+/// Runs a matched rule's lookups at the places it names.
+@overflow(wrap)
+priv fn run_rule(
+    t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, records: u64, count: u64, input: u64,
+) -> bool {
+    assert s.depth < 64
+    s.depth += 1
+    let before: Shape = s.clone()
+    let end: i64 = peek(t, g, s, input.to_i64() - 1) + 1
+    for i in 0..count {
+        let at: u64 = records + i * 4
+        s.index = before.index
+        s.flags = before.flags
+        s.mark_class = before.mark_class
+        s.mark_set = before.mark_set
+        advance(t, g, mut s, u16_at(t, at).to_i64())
+        let index: i64 = s.index
+        let lookup: u64 = lookup_at(t, s, u16_at(t, at + 2))
+        enter(t, mut s, lookup)
+        let length: i64 = s.count.to_i64()
+        let _ = apply_lookup(t, mut g, mut p, r, mut s, lookup)
+        end = end + s.count.to_i64() - length
+        if end < index { end = index }
+    }
+    s.index = end - 1
+    s.flags = before.flags
+    s.mark_class = before.mark_class
+    s.mark_set = before.mark_set
+    s.depth -= 1
+    true
+}
+
+@overflow(wrap)
+priv fn rest(count: u64) -> u64 { if count == 0 { 0 } else { count - 1 } }
+
+@overflow(wrap)
+priv fn apply_rules(
+    t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, set: u64, how: Match, classes: u64,
+) -> bool {
+    for i in 0..u16_at(t, set) {
+        let rule: u64 = entry(t, set, set, i)
+        let input: u64 = u16_at(t, rule)
+        let seq: Sequence = Sequence { how, base: classes, first: rule + 4, count: rest(input) }
+        if matches(t, g, s, 1, seq, false) {
+            return run_rule(t, mut g, mut p, r, mut s, seq.first + seq.count * 2, u16_at(t, rule + 2), input)
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_context(t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, sub: u64) -> bool {
+    let format: u64 = u16_at(t, sub)
+    if format == 3 {
+        let input: u64 = u16_at(t, sub + 2)
+        let seq: Sequence = Sequence { how: .Coverages, base: sub, first: sub + 6, count: input }
+        if !matches(t, g, s, 0, seq, false) { return false }
+        return run_rule(t, mut g, mut p, r, mut s, seq.first + input * 2, u16_at(t, sub + 4), input)
+    }
+    assert format == 1 || format == 2
+    let id: u64 = current(g, s)
+    let index: u64 = covered(t, follow(t, sub, sub + 2), id)
+    if index == NONE { return false }
+    if format == 1 {
+        return apply_rules(t, mut g, mut p, r, mut s, entry(t, sub, sub + 4, index), .Glyphs, 0)
+    }
+    let classes: u64 = follow(t, sub, sub + 4)
+    let set: u64 = entry(t, sub, sub + 6, class_of(t, classes, id))
+    apply_rules(t, mut g, mut p, r, mut s, set, .Classes, classes)
+}
+
+/// The class tables of a chained rule: before, in and after the input.
+@derive(Copy)
+struct Around { before: u64, input: u64, after: u64 }
+
+/// Class table offsets may be null when no rule needs them, so they are followed as they are used.
+@overflow(wrap)
+priv fn apply_chain_rules(
+    t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, set: u64, how: Match, classes: Around,
+) -> bool {
+    for i in 0..u16_at(t, set) {
+        let rule: u64 = entry(t, set, set, i)
+        let before: Sequence = Sequence { how, base: classes.before, first: rule + 2, count: u16_at(t, rule) }
+        let input_at: u64 = before.first + before.count * 2
+        let input: u64 = u16_at(t, input_at)
+        let inside: Sequence = Sequence { how, base: classes.input, first: input_at + 2, count: rest(input) }
+        let after_at: u64 = inside.first + inside.count * 2
+        let after: Sequence = Sequence { how, base: classes.after, first: after_at + 2, count: u16_at(t, after_at) }
+        if matches(t, g, s, 0 - before.count.to_i64(), before, true)
+            && matches(t, g, s, 1, inside, false)
+            && matches(t, g, s, 1 + inside.count.to_i64(), after, false)
+        {
+            let records: u64 = after.first + after.count * 2
+            return run_rule(t, mut g, mut p, r, mut s, records + 2, u16_at(t, records), input)
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_chain(t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, sub: u64) -> bool {
+    let format: u64 = u16_at(t, sub)
+    if format == 3 {
+        let before: Sequence = Sequence { how: .Coverages, base: sub, first: sub + 4, count: u16_at(t, sub + 2) }
+        let input_at: u64 = before.first + before.count * 2
+        let input: Sequence = Sequence { how: .Coverages, base: sub, first: input_at + 2, count: u16_at(t, input_at) }
+        let after_at: u64 = input.first + input.count * 2
+        let after: Sequence = Sequence { how: .Coverages, base: sub, first: after_at + 2, count: u16_at(t, after_at) }
+        if !matches(t, g, s, 0 - before.count.to_i64(), before, true)
+            || !matches(t, g, s, 0, input, false)
+            || !matches(t, g, s, input.count.to_i64(), after, false)
+        {
+            return false
+        }
+        let records: u64 = after.first + after.count * 2
+        return run_rule(t, mut g, mut p, r, mut s, records + 2, u16_at(t, records), input.count)
+    }
+    assert format == 1 || format == 2
+    let id: u64 = current(g, s)
+    let index: u64 = covered(t, follow(t, sub, sub + 2), id)
+    if index == NONE { return false }
+    if format == 1 {
+        let none: Around = Around { before: 0, input: 0, after: 0 }
+        return apply_chain_rules(t, mut g, mut p, r, mut s, entry(t, sub, sub + 4, index), .Glyphs, none)
+    }
+    let classes: Around = Around {
+        before: sub + u16_at(t, sub + 4),
+        input: follow(t, sub, sub + 6),
+        after: sub + u16_at(t, sub + 8),
+    }
+    let class: u64 = class_of(t, classes.input, id)
+    if class >= u16_at(t, sub + 10) { return false }
+    let set: u64 = u16_at(t, sub + 12 + class * 2)
+    if set == 0 { return false }
+    apply_chain_rules(t, mut g, mut p, r, mut s, sub + set, .Classes, classes)
+}
+
+/// Applies the first subtable of a lookup that takes the current glyph.
+@overflow(wrap)
+priv fn apply_lookup(t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, lookup: u64) -> bool {
+    let kind: u64 = u16_at(t, lookup)
+    for i in 0..u16_at(t, lookup + 4) {
+        let sub: u64 = entry(t, lookup, lookup + 4, i)
+        if apply_subtable(t, mut g, mut p, r, mut s, kind, sub) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_subtable(t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, kind: u64, sub: u64) -> bool {
+    let extension: u64 = if s.positioning { 9 } else { 7 }
+    if kind == extension {
+        let inner: u64 = u16_at(t, sub + 2)
+        assert inner != extension
+        return apply_subtable(t, mut g, mut p, r, mut s, inner, sub + u32_at(t, sub + 4))
+    }
+    if s.positioning {
+        if kind == 7 { return apply_context(t, mut g, mut p, r, mut s, sub) }
+        if kind == 8 { return apply_chain(t, mut g, mut p, r, mut s, sub) }
+        return position(t, mut g, mut p, r, s, kind, sub)
+    }
+    if kind == 5 { return apply_context(t, mut g, mut p, r, mut s, sub) }
+    if kind == 6 { return apply_chain(t, mut g, mut p, r, mut s, sub) }
+    substitute(t, mut g, mut s, kind, sub)
+}
+
+/// Runs lookups over the whole run, in order. `lookups` holds an index, an alternate and
+/// the bits of the feature for each.
+@overflow(wrap)
+priv fn apply_all(t: [u8], mut g: [u32], mut p: [f64], r: [f64], mut s: Shape, lookups: [u32]) {
+    let i: u64 = 0
+    while i < lookups.len() {
+        let lookup: u64 = lookup_at(t, s, lookups[i].to_u64())
+        s.alternate = lookups[i + 1].to_u64()
+        s.feature = lookups[i + 2]
+        enter(t, mut s, lookup)
+        let backwards: bool = !s.positioning && u16_at(t, lookup) == 8
+        let by: i64 = if backwards { -1 } else { 1 }
+        s.index = if backwards { s.count.to_i64() - 1 } else { 0 }
+        while present(s, s.index) {
+            if g[s.index.to_u64() * STRIDE + FEATURES] & s.feature != 0 {
+                let _ = apply_lookup(t, mut g, mut p, r, mut s, lookup)
+            }
+            step(t, g, mut s, by)
+        }
+        i += 3
+    }
+}
+
+/// Substitutes the glyphs of a run and returns how many there are then. `t` holds the font's
+/// tables; `g` has room for `capacity` glyphs, with ids and `length` code points filled in for
+/// `count`. `joining` is 1 for scripts whose letters join.
+/// Substituting moves nothing, so `p` and `r` may be empty.
+@export("shape_substitute")
+pub fn shape_substitute(
+    t: [u8], mut g: [u32], mut p: [f64], lookups: [u32], r: [f64], table: u32, gdef: u32, count: u32, capacity: u32,
+    length: u32, joining: u32,
+) -> u32 {
+    let s: Shape = open(t, table.to_u64(), gdef.to_u64(), count.to_u64(), capacity.to_u64(), false)
+    s.text_end += length.to_u64()
+    prepare(t, mut g, s)
+    assign_fractions(mut g, s.count)
+    if joining != 0 { assign_forms(mut g, s.count) }
+    apply_all(t, mut g, mut p, r, mut s, lookups)
+    s.count.to_u32()
+}

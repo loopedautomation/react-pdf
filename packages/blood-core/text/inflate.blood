@@ -1,0 +1,323 @@
+// Inflates zlib data whose size is known. It refuses whatever zlib might refuse, and leaves it to
+// JavaScript to say what is wrong.
+namespace textcore
+
+const FAST_BITS: u64 = 10
+const FAST_SIZE: u64 = 1024
+const FAST_MASK: u64 = 1023
+/// Entries of `fast` from here on are not literals.
+const LITERALS: u64 = 4096
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+]
+const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+/// The order in which a block gives the lengths of its code length codes.
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// No symbol: also what every failure in this file returns.
+const NONE: u64 = 65535
+
+/// The bits read from the input, but not used yet.
+@derive(Copy)
+struct Bits { at: u64, buffer: u64, count: u64 }
+
+/// Makes sure of 56 bits, or of all there are.
+priv fn fill(input: [u8], mut b: Bits) {
+    if b.at + 8 <= input.len() {
+        // Bits past `count` may be there already: they are the same ones
+        b.buffer |= std.bytes.load_u64_le(input, b.at) << b.count
+        b.at += (63 - b.count) >> 3
+        b.count |= 56
+        return
+    }
+    while b.at < input.len() && b.count < 56 {
+        b.buffer = b.buffer & ((1 << b.count) - 1) | input[b.at].to_u64() << b.count
+        b.count += 8
+        b.at += 1
+    }
+}
+
+/// Takes up to 16 bits, after a `fill`; `NONE + 1` when there are not as many.
+priv fn take(mut b: Bits, n: u64) -> u64 {
+    if b.count < n { return NONE + 1 }
+    let value: u64 = b.buffer & ((1 << n) - 1)
+    b.buffer >>= n
+    b.count -= n
+    value
+}
+
+/// A Huffman code. `fast` has the symbol and length for the next bits of the input, where these
+/// are enough; `counts` and `symbols` are for longer ones.
+struct Code { fast: [u16; 1024], counts: [u16; 16], symbols: [u16; 288] }
+
+priv fn new_code() -> Code { Code { fast: [0; 1024], counts: [0; 16], symbols: [0; 288] } }
+
+/// Prepares a code from the lengths of its symbols. Fails if it has too many codes, or, unless
+/// `sparse`, too few. A sparse one may still have one code, of one bit, or none.
+priv fn prepare(mut c: Code, lengths: [u8], sparse: bool) -> bool {
+    for i in 0..16 { c.counts[i] = 0 }
+    for i in 0..FAST_SIZE { c.fast[i] = 0 }
+    for i in 0..lengths.len() { c.counts[lengths[i].to_u64()] += 1 }
+    let used: u64 = lengths.len() - c.counts[0].to_u64()
+    c.counts[0] = 0
+
+    let left: i64 = 1
+    let starts: [u16; 16] = [0; 16]
+    let codes: [u32; 16] = [0; 16]
+    let code: u32 = 0
+    for n in 1..16 {
+        left = left * 2 - c.counts[n].to_i64()
+        if left < 0 { return false }
+        starts[n] = starts[n - 1] + c.counts[n - 1]
+        code = (code + c.counts[n - 1].to_u32()) * 2
+        codes[n] = code
+    }
+    if left > 0 && !(sparse && (used == 0 || used == 1 && c.counts[1] == 1)) { return false }
+
+    for i in 0..lengths.len() {
+        let n: u64 = lengths[i].to_u64()
+        if n == 0 { continue }
+        c.symbols[starts[n].to_u64()] = i.to_u16()
+        starts[n] += 1
+        let value: u32 = codes[n]
+        codes[n] += 1
+        if n > FAST_BITS { continue }
+        // Codes come with their first bit first
+        let reversed: u64 = 0
+        for _ in 0..n {
+            reversed = reversed * 2 + (value & 1).to_u64()
+            value >>= 1
+        }
+        let entry: u16 = (i * 16 + n).to_u16()
+        while reversed < FAST_SIZE {
+            c.fast[reversed] = entry
+            reversed += 1 << n
+        }
+    }
+    true
+}
+
+/// Reads a symbol. Needs `fill` first.
+priv fn symbol(c: Code, mut b: Bits) -> u64 {
+    let entry: u64 = c.fast[b.buffer & FAST_MASK].to_u64()
+    if entry != 0 {
+        let n: u64 = entry & 15
+        if n > b.count { return NONE }
+        b.buffer >>= n
+        b.count -= n
+        return entry >> 4
+    }
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for n in 1..16 {
+        if n > b.count { return NONE }
+        code |= (b.buffer >> (n - 1) & 1).to_i64()
+        let count: i64 = c.counts[n].to_i64()
+        if code - count < first {
+            b.buffer >>= n
+            b.count -= n
+            return c.symbols[(index + code - first).to_u64()].to_u64()
+        }
+        index += count
+        first = (first + count) * 2
+        code *= 2
+    }
+    NONE
+}
+
+/// Reads the two codes of a block that brings its own.
+priv fn read_codes(input: [u8], mut b: Bits, mut literals: Code, mut distances: Code) -> bool {
+    fill(input, mut b)
+    let head: u64 = take(mut b, 14)
+    if head > NONE { return false }
+    let literal_count: u64 = (head & 31) + 257
+    let distance_count: u64 = (head >> 5 & 31) + 1
+    if literal_count > 286 || distance_count > 30 { return false }
+
+    let lengths: [u8; 320] = [0; 320]
+    for i in 0..(head >> 10) + 4 {
+        fill(input, mut b)
+        let n: u64 = take(mut b, 3)
+        if n > NONE { return false }
+        lengths[ORDER[i].to_u64()] = n.to_u8()
+    }
+    if !prepare(mut literals, lengths[0..19], false) { return false }
+    for i in 0..19 { lengths[i] = 0 }
+
+    let total: u64 = literal_count + distance_count
+    let at: u64 = 0
+    while at < total {
+        fill(input, mut b)
+        let s: u64 = symbol(literals, mut b)
+        if s < 16 {
+            lengths[at] = s.to_u8()
+            at += 1
+            continue
+        }
+        if s > 18 || s == 16 && at == 0 { return false }
+        let more: u64 = take(mut b, if s == 16 { 2 } else if s == 17 { 3 } else { 7 })
+        if more > NONE { return false }
+        let repeat: u64 = more + if s == 18 { 11 } else { 3 }
+        if at + repeat > total { return false }
+        let value: u8 = if s == 16 { lengths[at - 1] } else { 0 }
+        for _ in 0..repeat {
+            lengths[at] = value
+            at += 1
+        }
+    }
+    // Without an end, a block has none
+    if lengths[256] == 0 { return false }
+    prepare(mut literals, lengths[0..literal_count], false) &&
+        prepare(mut distances, lengths[literal_count..total], true)
+}
+
+/// Copies the `length` bytes that start `distance` before `to`, to there. These may overlap.
+priv fn repeat(mut out: [u8], to: u64, distance: u64, length: u64) {
+    let end: u64 = to + length
+    let at: u64 = to
+    let gap: u64 = distance
+    if end + 8 <= out.len() {
+        // What repeats every 3 bytes also does every 9
+        while gap < 8 { gap += distance }
+        while at < end && at < to + gap - distance {
+            out[at] = out[at - distance]
+            at += 1
+        }
+        // May write past the end, where nothing is yet
+        while at < end {
+            std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(out, at - gap))
+            at += 8
+        }
+        return
+    }
+    while at < end {
+        out[at] = out[at - distance]
+        at += 1
+    }
+}
+
+/// Fills `out` from zlib data. Fails unless it is sound, and just as long.
+priv fn inflate(input: [u8], mut out: [u8]) -> bool {
+    if input.len() < 8 { return false }
+    let method: u64 = input[0].to_u64()
+    let flags: u64 = input[1].to_u64()
+    if method & 15 != 8 || method >> 4 > 7 || flags & 32 != 0 || (method * 256 + flags) % 31 != 0 { return false }
+    let window: u64 = 256 << (method >> 4)
+
+    let b: Bits = Bits { at: 2, buffer: 0, count: 0 }
+    let literals: Code = new_code()
+    let distances: Code = new_code()
+    let size: u64 = out.len()
+    let to: u64 = 0
+    let last: bool = false
+    while !last {
+        fill(input, mut b)
+        let head: u64 = take(mut b, 3)
+        if head > NONE { return false }
+        last = head & 1 == 1
+        let kind: u64 = head >> 1
+        if kind == 3 { return false }
+        if kind == 0 {
+            b.at -= b.count / 8
+            b.buffer = 0
+            b.count = 0
+            if b.at + 4 > input.len() { return false }
+            let length: u64 = input[b.at].to_u64() + input[b.at + 1].to_u64() * 256
+            let check: u64 = input[b.at + 2].to_u64() + input[b.at + 3].to_u64() * 256
+            b.at += 4
+            if length + check != 65535 || b.at + length > input.len() || to + length > size { return false }
+            for i in 0..length { out[to + i] = input[b.at + i] }
+            b.at += length
+            to += length
+            continue
+        }
+        if kind == 1 {
+            let lengths: [u8; 320] = [8; 320]
+            for i in 144..256 { lengths[i] = 9 }
+            for i in 256..280 { lengths[i] = 7 }
+            for i in 288..320 { lengths[i] = 5 }
+            if !prepare(mut literals, lengths[0..288], false) { return false }
+            if !prepare(mut distances, lengths[288..320], false) { return false }
+        } else if !read_codes(input, mut b, mut literals, mut distances) { return false }
+
+        while true {
+            // Enough for a length and a distance, with their extra bits: 48 at most
+            fill(input, mut b)
+            let s: u64 = symbol(literals, mut b)
+            if s < 256 {
+                if to >= size { return false }
+                out[to] = s.to_u8()
+                to += 1
+                // Two more, if short: these leave 56 - 15 - 20 bits, and the next round fills up
+                for _ in 0..2 {
+                    let entry: u64 = literals.fast[b.buffer & FAST_MASK].to_u64()
+                    let n: u64 = entry & 15
+                    if entry == 0 || entry >= LITERALS || n > b.count || to >= size { break }
+                    b.buffer >>= n
+                    b.count -= n
+                    out[to] = (entry >> 4).to_u8()
+                    to += 1
+                }
+                continue
+            }
+            if s == 256 { break }
+            if s > 285 { return false }
+            let extra: u64 = take(mut b, LENGTH_EXTRA[s - 257].to_u64())
+            if extra > NONE { return false }
+            let length: u64 = LENGTH_BASE[s - 257].to_u64() + extra
+            let d: u64 = symbol(distances, mut b)
+            if d > 29 { return false }
+            let far: u64 = take(mut b, DISTANCE_EXTRA[d].to_u64())
+            if far > NONE { return false }
+            let distance: u64 = DISTANCE_BASE[d].to_u64() + far
+            if distance > to || distance > window || to + length > size { return false }
+            repeat(mut out, to, distance, length)
+            to += length
+        }
+    }
+
+    b.at -= b.count / 8
+    if to != size || b.at + 4 > input.len() { return false }
+    let sum: u64 = input[b.at].to_u64() << 24 | input[b.at + 1].to_u64() << 16 | input[b.at + 2].to_u64() << 8 |
+        input[b.at + 3].to_u64()
+    sum == adler(out)
+}
+
+/// The checksum of zlib data.
+priv fn adler(bytes: [u8]) -> u64 {
+    let a: u32 = 1
+    let b: u32 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        // The most that cannot overflow
+        let end: u64 = if at + 5552 < bytes.len() { at + 5552 } else { bytes.len() }
+        while at + 8 <= end {
+            // Sums the bytes of a word, plain and weighted, in lanes of 16 bits
+            let word: u64 = std.bytes.load_u64_le(bytes, at)
+            let even: u64 = word & 0x00ff00ff00ff00ff
+            let odd: u64 = word >> 8 & 0x00ff00ff00ff00ff
+            let weighted: u64 = (even.wrapping_mul(0x0008000600040002) >> 48) +
+                (odd.wrapping_mul(0x0007000500030001) >> 48)
+            b += a * 8 + weighted.to_u32()
+            a += ((even + odd).wrapping_mul(0x0001000100010001) >> 48).to_u32()
+            at += 8
+        }
+        while at < end {
+            a += bytes[at].to_u32()
+            b += a
+            at += 1
+        }
+        a %= 65521
+        b %= 65521
+    }
+    (b * 65536 + a).to_u64()
+}

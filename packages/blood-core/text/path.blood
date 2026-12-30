@@ -1,0 +1,324 @@
+// SVG paths: a port of pdfkit's parser, which writes them as PDF operators.
+// Copyright (c) 2014-present Devon Govett. MIT licensed; see NOTICE.md.
+namespace textcore
+
+const PI: f64 = 3.141592653589793
+
+/// Where the path is: the current point, the last control point, and the start of the subpath.
+@derive(Copy)
+struct Pen {
+    x: f64
+    y: f64
+    px: f64
+    py: f64
+    /// Whether there is a last control point.
+    held: bool
+    sx: f64
+    sy: f64
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn is_space(c: u8) -> bool { c == 32 || c == 9 || c == 13 || c == 10 }
+
+/// How many numbers a command takes, or 8 for what is not a command.
+priv fn arity(c: u8) -> u64 {
+    match c {
+        65 | 97 => 7
+        67 | 99 => 6
+        72 | 104 | 86 | 118 => 1
+        76 | 108 | 77 | 109 | 84 | 116 => 2
+        81 | 113 | 83 | 115 => 4
+        90 | 122 => 0
+        _ => 8
+    }
+}
+
+/// Reads the number at `from` into `a[slot]`. Returns where it ends, or `from` when there is none.
+priv fn read_number(d: [u8], from: u64, mut a: [f64], slot: u64, mut w: Writer) -> u64 {
+    let i: u64 = from
+    let negative: bool = false
+    if d[i] == 43 || d[i] == 45 {
+        negative = d[i] == 45
+        i += 1
+    }
+    let start: u64 = i
+    let digits: u64 = 0
+    while i < d.len() && is_digit(d[i]) {
+        i += 1
+        digits += 1
+    }
+    let end: u64 = i
+    if i < d.len() && d[i] == 46 {
+        i += 1
+        let first: u64 = i
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+        if i > first {
+            digits += i - first
+            end = i
+        }
+    }
+    if digits == 0 { return from }
+    if i < d.len() && (d[i] == 69 || d[i] == 101) {
+        i += 1
+        if i < d.len() && (d[i] == 43 || d[i] == 45) { i += 1 }
+        let first: u64 = i
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+        if i > first { end = i }
+    }
+
+    // Short numbers are a whole number over a power of ten, which rounds once.
+    let whole: u64 = 0
+    let scale: f64 = 1.0
+    let point: bool = false
+    let k: u64 = start
+    while k < end && end - start <= 16 && (is_digit(d[k]) || d[k] == 46) {
+        if d[k] == 46 {
+            point = true
+        } else {
+            whole = whole * 10 + (d[k] - 48).to_u64()
+            if point { scale = scale * 10.0 }
+        }
+        k += 1
+    }
+    let value: f64 = whole.to_f64() / scale
+    if k < end {
+        value = std.num.parse_f64_bytes(d[start..end]) ?? std.f64.NAN
+        if value != value { w.failed = true }
+    }
+    a[slot] = if negative { -value } else { value }
+    i
+}
+
+priv fn put_point(mut o: [u8], mut w: Writer, x: f64, y: f64) {
+    put_number(mut o, mut w, x)
+    put(mut o, mut w, 32)
+    put_number(mut o, mut w, y)
+    put(mut o, mut w, 32)
+}
+
+priv fn put_operator(mut o: [u8], mut w: Writer, operator: u8) {
+    put(mut o, mut w, operator)
+    put(mut o, mut w, 10)
+}
+
+priv fn put_curve(mut o: [u8], mut w: Writer, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) {
+    put_point(mut o, mut w, ax, ay)
+    put_point(mut o, mut w, bx, by)
+    put_point(mut o, mut w, x, y)
+    put_operator(mut o, mut w, 99)
+}
+
+priv fn line_to(mut o: [u8], mut w: Writer, mut p: Pen, x: f64, y: f64) {
+    p.x = x
+    p.y = y
+    p.held = false
+    put_point(mut o, mut w, x, y)
+    put_operator(mut o, mut w, 108)
+}
+
+priv fn quadratic(mut o: [u8], mut w: Writer, mut p: Pen, cx: f64, cy: f64, x: f64, y: f64) {
+    let part: f64 = 2.0 / 3.0
+    put_curve(
+        mut o, mut w,
+        p.x + part * (cx - p.x), p.y + part * (cy - p.y), x + part * (cx - x), y + part * (cy - y), x, y,
+    )
+    p.px = cx
+    p.py = cy
+    p.held = true
+    p.x = x
+    p.y = y
+}
+
+/// Draws an arc as curves of at most a quarter turn. `a` holds the command's numbers.
+priv fn arc(mut o: [u8], mut w: Writer, mut p: Pen, a: [f64], x: f64, y: f64) needs { Host } {
+    let turn: f64 = a[2] * (PI / 180.0)
+    let sin: f64 = Host.sin(turn)
+    let cos: f64 = Host.cos(turn)
+    let rx: f64 = size(a[0])
+    let ry: f64 = size(a[1])
+    let large: bool = a[3] != 0.0
+    let sweep: bool = a[4] != 0.0
+    p.px = cos * (p.x - x) * 0.5 + sin * (p.y - y) * 0.5
+    p.py = cos * (p.y - y) * 0.5 - sin * (p.x - x) * 0.5
+    p.held = true
+    let grow: f64 = p.px * p.px / (rx * rx) + p.py * p.py / (ry * ry)
+    if grow > 1.0 {
+        grow = grow.sqrt()
+        rx = rx * grow
+        ry = ry * grow
+    }
+    let a00: f64 = cos / rx
+    let a01: f64 = sin / rx
+    let a10: f64 = -sin / ry
+    let a11: f64 = cos / ry
+    let x0: f64 = a00 * p.x + a01 * p.y
+    let y0: f64 = a10 * p.x + a11 * p.y
+    let x1: f64 = a00 * x + a01 * y
+    let y1: f64 = a10 * x + a11 * y
+    let d: f64 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+    let square: f64 = 1.0 / d - 0.25
+    if square < 0.0 { square = 0.0 }
+    let factor: f64 = square.sqrt()
+    if sweep == large { factor = -factor }
+    let xc: f64 = 0.5 * (x0 + x1) - factor * (y1 - y0)
+    let yc: f64 = 0.5 * (y0 + y1) + factor * (x1 - x0)
+    let from: f64 = Host.atan2(y0 - yc, x0 - xc)
+    let span: f64 = Host.atan2(y1 - yc, x1 - xc) - from
+    if span < 0.0 && sweep {
+        span = span + 2.0 * PI
+    } else if span > 0.0 && !sweep {
+        span = span - 2.0 * PI
+    }
+    // Radii of zero make this not a number. JavaScript then draws nothing.
+    if span != span { return }
+    let count: f64 = size(span / (PI * 0.5 + 0.001)).ceil()
+    let i: f64 = 0.0
+    while i < count {
+        let start: f64 = from + i * span / count
+        let end: f64 = from + (i + 1.0) * span / count
+        let b00: f64 = cos * rx
+        let b01: f64 = -sin * ry
+        let b10: f64 = sin * rx
+        let b11: f64 = cos * ry
+        let half: f64 = 0.5 * (end - start)
+        let t: f64 = 8.0 / 3.0 * Host.sin(half * 0.5) * Host.sin(half * 0.5) / Host.sin(half)
+        let ax: f64 = xc + Host.cos(start) - t * Host.sin(start)
+        let ay: f64 = yc + Host.sin(start) + t * Host.cos(start)
+        let ex: f64 = xc + Host.cos(end)
+        let ey: f64 = yc + Host.sin(end)
+        let bx: f64 = ex + t * Host.sin(end)
+        let by: f64 = ey - t * Host.cos(end)
+        put_curve(
+            mut o, mut w,
+            b00 * ax + b01 * ay, b10 * ax + b11 * ay, b00 * bx + b01 * by, b10 * bx + b11 * by,
+            b00 * ex + b01 * ey, b10 * ex + b11 * ey,
+        )
+        i = i + 1.0
+    }
+}
+
+/// Writes one command. `x` and `y` are what its numbers are relative to.
+priv fn draw(mut o: [u8], mut w: Writer, mut p: Pen, command: u8, a: [f64], relative: bool) needs { Host } {
+    let x: f64 = p.x
+    let y: f64 = p.y
+    match command {
+        77 => {
+            p.x = if relative { x + a[0] } else { a[0] }
+            p.y = if relative { y + a[1] } else { a[1] }
+            p.held = false
+            p.sx = p.x
+            p.sy = p.y
+            put_point(mut o, mut w, p.x, p.y)
+            put_operator(mut o, mut w, 109)
+        }
+        76 => if relative { line_to(mut o, mut w, mut p, x + a[0], y + a[1]) } else { line_to(mut o, mut w, mut p, a[0], a[1]) }
+        72 => line_to(mut o, mut w, mut p, if relative { x + a[0] } else { a[0] }, y)
+        86 => line_to(mut o, mut w, mut p, x, if relative { y + a[0] } else { a[0] })
+        67 => {
+            let ox: f64 = if relative { x } else { 0.0 }
+            let oy: f64 = if relative { y } else { 0.0 }
+            p.px = a[2] + ox
+            p.py = a[3] + oy
+            p.held = true
+            p.x = a[4] + ox
+            p.y = a[5] + oy
+            put_curve(mut o, mut w, a[0] + ox, a[1] + oy, p.px, p.py, p.x, p.y)
+        }
+        83 => {
+            let cx: f64 = if p.held { p.px } else { x }
+            let cy: f64 = if p.held { p.py } else { y }
+            let ox: f64 = if relative { x } else { 0.0 }
+            let oy: f64 = if relative { y } else { 0.0 }
+            p.px = ox + a[0]
+            p.py = oy + a[1]
+            p.held = true
+            p.x = ox + a[2]
+            p.y = oy + a[3]
+            put_curve(mut o, mut w, x - (cx - x), y - (cy - y), p.px, p.py, p.x, p.y)
+        }
+        81 => if relative {
+            quadratic(mut o, mut w, mut p, a[0] + x, a[1] + y, a[2] + x, a[3] + y)
+        } else {
+            quadratic(mut o, mut w, mut p, a[0], a[1], a[2], a[3])
+        }
+        65 => {
+            let ex: f64 = if relative { a[5] + x } else { a[5] }
+            let ey: f64 = if relative { a[6] + y } else { a[6] }
+            arc(mut o, mut w, mut p, a, ex, ey)
+            p.x = ex
+            p.y = ey
+        }
+        _ => {
+            put_operator(mut o, mut w, 104)
+            p.x = p.sx
+            p.y = p.sy
+        }
+    }
+}
+
+/// Writes the path `d` as PDF operators, one to a line. `a` is room for seven numbers. Stops where
+/// the path stops making sense. Returns how many bytes there are plus one, or 0 when JavaScript has
+/// to write it: for numbers that cannot be written here, for smooth quadratics, and for more bytes
+/// than `o` has room for.
+@export("text_path")
+pub fn text_path(d: [u8], mut a: [f64], mut o: [u8]) -> u32 needs { Host } {
+    let w: Writer = Writer { length: 0, failed: false }
+    let p: Pen = Pen { x: 0.0, y: 0.0, px: 0.0, py: 0.0, held: true, sx: 0.0, sy: 0.0 }
+    let command: u8 = 0
+    let wanted: u64 = 0
+    let had: u64 = 0
+    let can_comma: bool = false
+    let comma: bool = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c: u8 = d[i]
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if can_comma && c == 44 {
+            if comma { break }
+            comma = true
+            i += 1
+            continue
+        }
+        // An arc is up to five curves of 150 bytes.
+        if w.length + 1000 > o.len() { return 0 }
+        let count: u64 = arity(c)
+        if count < 8 {
+            if comma || had != 0 || command == 0 && c != 77 && c != 109 { break }
+            if c == 84 || c == 116 { return 0 }
+            command = c
+            wanted = count
+            can_comma = false
+            if count == 0 { draw(mut o, mut w, mut p, 90, a, false) }
+            i += 1
+            continue
+        }
+        if command == 0 || wanted == 0 { break }
+
+        let upper: u8 = if command > 90 { command - 32 } else { command }
+        let next: u64 = i
+        if upper == 65 && (had == 3 || had == 4) {
+            if c == 48 || c == 49 {
+                a[had] = (c - 48).to_f64()
+                next = i + 1
+            }
+        } else if upper != 65 || had > 1 || c != 43 && c != 45 {
+            next = read_number(d, i, mut a, had, mut w)
+        }
+        if next == i { break }
+        i = next
+        had += 1
+        can_comma = true
+        comma = false
+        if had == wanted {
+            draw(mut o, mut w, mut p, upper, a, command > 90)
+            if command == 77 { command = 76 }
+            if command == 109 { command = 108 }
+            had = 0
+        }
+    }
+    if w.failed { 0 } else { (w.length + 1).to_u32() }
+}

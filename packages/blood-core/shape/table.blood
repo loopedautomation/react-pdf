@@ -1,0 +1,244 @@
+// OpenType shaping: a port of the GSUB and GPOS processors of fontkit v3.
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace shapecore
+
+// The run is one array, `g`: a record of STRIDE slots per glyph, then the code
+// points the glyphs stand for. Keep these offsets in step with src/shape.ts.
+const ID: u64 = 0
+const KIND: u64 = 1
+const MARK_CLASS: u64 = 2
+/// Which ligature a glyph belongs to; 0 is none.
+const LIGATURE: u64 = 3
+/// Component of that ligature plus one; 0 is none.
+const COMPONENT: u64 = 4
+/// Glyph this one hangs from, plus one; 0 is none.
+const CURSIVE: u64 = 5
+const ATTACHED: u64 = 6
+/// Where the glyph's code points start, and how many there are.
+const TEXT: u64 = 7
+const LENGTH: u64 = 8
+/// Which features apply to the glyph; see joining.blood.
+const FEATURES: u64 = 9
+const STRIDE: u64 = 10
+
+const BASE: u32 = 1
+const JOINED: u32 = 2
+const MARK: u32 = 4
+
+const RIGHT_TO_LEFT: u64 = 1
+const IGNORE_BASES: u64 = 2
+const IGNORE_LIGATURES: u64 = 4
+const IGNORE_MARKS: u64 = 8
+const USE_MARK_SET: u64 = 16
+
+/// Stands for a table the font does not have.
+const MISSING: u64 = 4294967295
+
+const NONE: u64 = 18_446_744_073_709_551_615
+
+/// What the lookups of one run share. The first group is fontkit's GlyphIterator.
+pub struct Shape {
+    index: i64
+    flags: u64
+    mark_class: u64
+    mark_set: u64
+
+    count: u64
+    capacity: u64
+    /// First free slot after the code points.
+    text_end: u64
+    next_ligature: u32
+    /// Which alternate the current feature asks for.
+    alternate: u64
+    /// The bits of the current feature, one of which a glyph needs to have.
+    feature: u32
+    depth: u32
+
+    lookups: u64
+    positioning: bool
+    classes: u64
+    mark_classes: u64
+    mark_sets: u64
+    variations: u64
+}
+
+@overflow(wrap)
+priv fn u16_at(t: [u8], at: u64) -> u64 {
+    (t[at].to_u64() << 8) | t[at + 1].to_u64()
+}
+
+@overflow(wrap)
+priv fn u32_at(t: [u8], at: u64) -> u64 {
+    (u16_at(t, at) << 16) | u16_at(t, at + 2)
+}
+
+priv fn i16_at(t: [u8], at: u64) -> f64 {
+    let raw: f64 = u16_at(t, at).to_f64()
+    if raw >= 32768.0 { raw - 65536.0 } else { raw }
+}
+
+/// Follows a 16-bit offset stored at `at`. fontkit throws on a null one here, so this traps.
+@overflow(wrap)
+priv fn follow(t: [u8], from: u64, at: u64) -> u64 {
+    let offset: u64 = u16_at(t, at)
+    assert offset != 0
+    from + offset
+}
+
+/// Follows entry `i` of a counted list of offsets.
+@overflow(wrap)
+priv fn entry(t: [u8], from: u64, count_at: u64, i: u64) -> u64 {
+    assert i < u16_at(t, count_at)
+    follow(t, from, count_at + 2 + i * 2)
+}
+
+/// Finds a glyph among sorted ranges of `size` bytes that start with a first and a last glyph.
+@overflow(wrap)
+priv fn range_of(t: [u8], first: u64, count: u64, size: u64, id: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = count
+    while low < high {
+        let middle: u64 = (low + high) >> 1
+        let at: u64 = first + middle * size
+        if id < u16_at(t, at) {
+            high = middle
+        } else if size > 2 && id <= u16_at(t, at + 2) || size == 2 && id == u16_at(t, at) {
+            return at
+        } else {
+            low = middle + 1
+        }
+    }
+    NONE
+}
+
+/// A glyph's index in a coverage table, or NONE.
+@overflow(wrap)
+priv fn covered(t: [u8], at: u64, id: u64) -> u64 {
+    let format: u64 = u16_at(t, at)
+    let count: u64 = u16_at(t, at + 2)
+    if format == 1 {
+        let found: u64 = range_of(t, at + 4, count, 2, id)
+        return if found == NONE { NONE } else { (found - at - 4) >> 1 }
+    }
+    assert format == 2
+    let found: u64 = range_of(t, at + 4, count, 6, id)
+    if found == NONE { NONE } else { u16_at(t, found + 4) + id - u16_at(t, found) }
+}
+
+@overflow(wrap)
+priv fn class_of(t: [u8], at: u64, id: u64) -> u64 {
+    let format: u64 = u16_at(t, at)
+    if format == 1 {
+        let start: u64 = u16_at(t, at + 2)
+        if id < start || id - start >= u16_at(t, at + 4) { return 0 }
+        return u16_at(t, at + 6 + (id - start) * 2)
+    }
+    assert format == 2
+    let found: u64 = range_of(t, at + 4, u16_at(t, at + 2), 6, id)
+    if found == NONE { 0 } else { u16_at(t, found + 4) }
+}
+
+@overflow(wrap)
+priv fn open(t: [u8], table: u64, gdef: u64, count: u64, capacity: u64, positioning: bool) -> Shape {
+    let s: Shape = Shape {
+        index: 0, flags: 0, mark_class: 0, mark_set: 0,
+        count, capacity, text_end: capacity * STRIDE, next_ligature: 1, alternate: 0, feature: EVERY, depth: 0,
+        lookups: if table == MISSING { 0 } else { follow(t, table, table + 8) }, positioning,
+        classes: 0, mark_classes: 0, mark_sets: 0, variations: 0,
+    }
+    // Table 0 is never GDEF: the caller puts GSUB or GPOS first.
+    if gdef == 0 { return s }
+    let version: u64 = u32_at(t, gdef)
+    let classes: u64 = u16_at(t, gdef + 4)
+    let mark_classes: u64 = u16_at(t, gdef + 10)
+    if classes != 0 { s.classes = gdef + classes }
+    if mark_classes != 0 { s.mark_classes = gdef + mark_classes }
+    if version >= 65538 {
+        let sets: u64 = u16_at(t, gdef + 12)
+        if sets != 0 { s.mark_sets = gdef + sets }
+    }
+    if version == 65539 {
+        let variations: u64 = u32_at(t, gdef + 14)
+        if variations != 0 { s.variations = gdef + variations }
+    }
+    s
+}
+
+priv fn lookup_at(t: [u8], s: Shape, i: u64) -> u64 { entry(t, s.lookups, s.lookups, i) }
+
+/// Takes on a lookup's flags.
+@overflow(wrap)
+priv fn enter(t: [u8], mut s: Shape, lookup: u64) {
+    s.mark_class = t[lookup + 2].to_u64()
+    s.flags = t[lookup + 3].to_u64()
+    s.mark_set = 0
+    if s.flags & USE_MARK_SET == 0 || s.mark_sets == 0 { return }
+    let i: u64 = u16_at(t, lookup + 6 + u16_at(t, lookup + 4) * 2)
+    if i >= u16_at(t, s.mark_sets + 2) { return }
+    let offset: u64 = u32_at(t, s.mark_sets + 4 + i * 4)
+    if offset != 0 { s.mark_set = s.mark_sets + offset }
+}
+
+priv fn present(s: Shape, i: i64) -> bool { i >= 0 && i < s.count.to_i64() }
+
+/// The record of glyph `i`, which has to exist.
+@overflow(wrap)
+priv fn record(s: Shape, i: i64) -> u64 {
+    assert present(s, i)
+    i.to_u64() * STRIDE
+}
+
+@overflow(wrap)
+priv fn current(g: [u32], s: Shape) -> u64 { g[record(s, s.index) + ID].to_u64() }
+
+/// Gives a glyph a new id, and the classes that come with it.
+@overflow(wrap)
+priv fn set_id(t: [u8], mut g: [u32], s: Shape, at: u64, id: u64) {
+    g[at + ID] = id.to_u32()
+    g[at + MARK_CLASS] = 0
+    if s.classes == 0 {
+        g[at + KIND] = if g[at + LENGTH] > 1 { BASE | JOINED } else { BASE }
+        return
+    }
+    let class: u64 = class_of(t, s.classes, id)
+    g[at + KIND] = if class == 1 { BASE } else if class == 2 { JOINED } else if class == 3 { MARK } else { 0 }
+    if s.mark_classes != 0 { g[at + MARK_CLASS] = class_of(t, s.mark_classes, id).to_u32() }
+}
+
+@overflow(wrap)
+priv fn ignored(t: [u8], g: [u32], s: Shape) -> bool {
+    if s.flags & 30 == 0 && s.mark_class == 0 { return false }
+    let at: u64 = s.index.to_u64() * STRIDE
+    let kind: u32 = g[at + KIND]
+    let mark: bool = kind & MARK != 0
+    if mark && s.flags & USE_MARK_SET != 0 {
+        return s.mark_set == 0 || covered(t, s.mark_set, g[at + ID].to_u64()) == NONE
+    }
+    mark && s.flags & IGNORE_MARKS != 0
+        || kind & BASE != 0 && s.flags & IGNORE_BASES != 0
+        || kind & JOINED != 0 && s.flags & IGNORE_LIGATURES != 0
+        || mark && s.mark_class != 0 && g[at + MARK_CLASS].to_u64() != s.mark_class
+}
+
+@overflow(wrap)
+priv fn step(t: [u8], g: [u32], mut s: Shape, by: i64) {
+    s.index += by
+    while present(s, s.index) && ignored(t, g, s) { s.index += by }
+}
+
+@overflow(wrap)
+priv fn advance(t: [u8], g: [u32], mut s: Shape, count: i64) {
+    let by: i64 = if count < 0 { -1 } else { 1 }
+    let left: i64 = count * by
+    while left > 0 {
+        step(t, g, mut s, by)
+        left -= 1
+    }
+}
+
+/// Where `advance` would end up.
+priv fn peek(t: [u8], g: [u32], s: Shape, count: i64) -> i64 {
+    let ahead: Shape = s.clone()
+    advance(t, g, mut ahead, count)
+    ahead.index
+}

@@ -1,35 +1,32 @@
 import { Glyph } from '@react-pdf/textkit';
 
-const encodeGlyphs = (font: any, glyphs: Glyph[]) => {
+/**
+ * Get what stands for each glyph in a font, adding glyphs to embedded fonts
+ *
+ * @param font - PDF font
+ * @param glyphs
+ * @returns Codes, and how many hexadecimal digits they are written with
+ */
+export const getGlyphCodes = (font: any, glyphs: Glyph[]) => {
+  // Standard font path
+  if (!font.subset) return { codes: glyphs.map(({ id }) => id), digits: 2 };
+
   // Embedded font path (has font subset)
-  if (font.subset) {
-    const res: string[] = [];
+  const codes: number[] = [];
 
-    for (let i = 0; i < glyphs.length; i++) {
-      const glyph = glyphs[i];
-      const gid = font.subset.includeGlyph(glyph.id);
-      res.push(`0000${gid.toString(16)}`.slice(-4));
+  for (let i = 0; i < glyphs.length; i++) {
+    const glyph = glyphs[i];
+    const gid = font.subset.includeGlyph(glyph.id);
+    codes.push(gid);
 
-      if (font.widths[gid] == null) {
-        font.widths[gid] = glyph.advanceWidth * font.scale;
-      }
-
-      if (font.unicode[gid] == null) {
-        font.unicode[gid] = glyph.codePoints;
-      }
+    if (font.widths[gid] == null) {
+      font.widths[gid] = glyph.advanceWidth * font.scale;
     }
 
-    return res;
+    if (font.unicode[gid] == null) {
+      font.unicode[gid] = glyph.codePoints;
+    }
   }
 
-  // Standard font path
-  const res: string[] = [];
-
-  for (const glyph of glyphs) {
-    res.push(`00${glyph.id.toString(16)}`.slice(-2));
-  }
-
-  return res;
+  return { codes, digits: 4 };
 };
-
-export default encodeGlyphs;

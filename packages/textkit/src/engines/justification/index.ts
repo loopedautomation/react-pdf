@@ -1,4 +1,6 @@
-import getFactors from './getFactors';
+import { getText } from '@react-pdf/blood-core';
+
+import getFactors, { describeGlyphs, getRules } from './getFactors';
 import getDistances from './getDistances';
 import advanceWidth from '../../attributedString/advanceWidth';
 import { AttributedString, LayoutOptions } from '../../types';
@@ -10,7 +12,7 @@ import { AttributedString, LayoutOptions } from '../../types';
  * @param line
  * @returns Line
  */
-const justifyLine = (distances: number[], line: AttributedString) => {
+const justifyLine = (distances: ArrayLike<number>, line: AttributedString) => {
   let index = 0;
   for (const run of line.runs) {
     for (const position of run.positions) {
@@ -38,8 +40,10 @@ const justification = (options: LayoutOptions) => {
 
     if (gap === 0) return line; // Exact fit
 
-    const factors = getFactors(gap, line, options);
-    const distances = getDistances(gap, factors);
+    const { letters, spaces } = getRules(gap, options);
+    const distances =
+      getText()?.justify(describeGlyphs(line), letters, spaces, gap) ??
+      getDistances(gap, getFactors(gap, line, options));
 
     return justifyLine(distances, line);
   };

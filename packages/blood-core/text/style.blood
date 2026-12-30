@@ -1,0 +1,475 @@
+// Style values: units, colours, shorthands and transforms. Values that are written in an unusual
+// way are left to JavaScript. Sources are printable ASCII.
+// Copyright (c) Diego Muracciole, Heather Arthur and David Mark Clements. MIT licensed; see NOTICE.md.
+namespace textcore
+
+// What a value is. Keep these and the parts in step with src/text.ts.
+const STYLE_UNIT: u32 = 0
+const STYLE_COLOR: u32 = 1
+const STYLE_BOX: u32 = 2
+const STYLE_BOX_AUTO: u32 = 3
+const STYLE_BORDER: u32 = 4
+const STYLE_FLEX: u32 = 5
+const STYLE_GAP: u32 = 6
+const STYLE_POSITION: u32 = 7
+const STYLE_ORIGIN: u32 = 8
+const STYLE_TRANSFORM: u32 = 9
+
+// What a part is
+const ABSENT: u32 = 0
+const NUMBER: u32 = 1
+/// Text of the source: its start times 65536, and its length.
+const TEXT: u32 = 2
+/// A colour: red, green, blue, from high to low.
+const OPAQUE: u32 = 3
+/// Likewise, with alpha at the end.
+const CLEAR: u32 = 4
+const WORD: u32 = 5
+/// Starts a transform: its name, one of `OPERATIONS`.
+const OPERATION: u32 = 6
+
+const WORD_AUTO: f64 = 0.0
+const WORD_START: f64 = 1.0
+const WORD_MIDDLE: f64 = 2.0
+const WORD_END: f64 = 3.0
+const WORD_SOLID: f64 = 4.0
+const WORD_DASHED: f64 = 5.0
+const WORD_DOTTED: f64 = 6.0
+
+@derive(Copy)
+struct Part { kind: u32, value: f64 }
+
+/// The parts found so far. `failed` leaves the value to JavaScript.
+@derive(Copy)
+struct Parts { count: u64, failed: bool }
+
+/// A piece of the source.
+@derive(Copy)
+struct Span { from: u64, to: u64 }
+
+priv fn add(mut kinds: [u32], mut values: [f64], mut parts: Parts, part: Part) {
+    if parts.count >= kinds.len() {
+        parts.failed = true
+        return
+    }
+    kinds[parts.count] = part.kind
+    values[parts.count] = part.value
+    parts.count += 1
+}
+
+priv fn text_of(s: Span) -> Part { Part { kind: TEXT, value: (s.from * 65536 + s.to - s.from).to_f64() } }
+
+priv fn number_of(n: f64) -> Part { Part { kind: NUMBER, value: n } }
+
+priv fn word_of(n: f64) -> Part { Part { kind: WORD, value: n } }
+
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// Whether a piece of the source is a word in lower case; of any case if `loose`.
+priv fn says(d: [u8], s: Span, word: [u8], loose: bool) -> bool {
+    if s.to - s.from != word.len() { return false }
+    for i in 0..word.len() {
+        let c: u8 = d[s.from + i]
+        if (if loose { lower(c) } else { c }) != word[i] { return false }
+    }
+    true
+}
+
+/// Where a number that starts at `from` ends: `-?\\d*\\.?\\d+`, with a plus too if `plus`. Returns
+/// `from` if there is none.
+priv fn number_end(d: [u8], from: u64, to: u64, plus: bool) -> u64 {
+    let i: u64 = from
+    if i < to && (d[i] == 45 || plus && d[i] == 43) { i += 1 }
+    let start: u64 = i
+    while i < to && is_digit(d[i]) { i += 1 }
+    let end: u64 = i
+    if i + 1 < to && d[i] == 46 && is_digit(d[i + 1]) {
+        i += 1
+        while i < to && is_digit(d[i]) { i += 1 }
+        end = i
+    }
+    if end == start { from } else { end }
+}
+
+priv fn parse(d: [u8], from: u64, to: u64) -> f64 {
+    let start: u64 = if d[from] == 43 { from + 1 } else { from }
+    std.num.parse_f64_bytes(d[start..to]) ?? 0.0 / 0.0
+}
+
+/// Rounds halves up, like Math.round. For numbers that fit an integer.
+priv fn round(n: f64) -> f64 {
+    if !(n > -LARGEST && n < LARGEST) { return n }
+    let whole: f64 = n.to_i64().to_f64()
+    if whole > n { whole -= 1.0 }
+    if n - whole >= 0.5 { whole += 1.0 }
+    if whole == 0.0 && (n < 0.0 || 1.0 / n < 0.0) { -0.0 } else { whole }
+}
+
+/// A length in points. `settings` are the points in a px and a rem, and in a hundredth of the
+/// width and of the height. What is not a length stays text.
+priv fn unit(d: [u8], s: Span, settings: [f64]) -> Part {
+    let end: u64 = number_end(d, s.from, s.to, false)
+    if end == s.from { return text_of(s) }
+    let n: f64 = parse(d, s.from, end)
+    let rest: u64 = s.to - end
+    if rest == 0 { return number_of(n) }
+    if rest == 3 && d[end] == 114 && d[end + 1] == 101 && d[end + 2] == 109 { return number_of(n * settings[1]) }
+    if rest != 2 { return text_of(s) }
+    let a: u8 = d[end]
+    let b: u8 = d[end + 1]
+    if a == 112 && b == 116 { return number_of(n) }
+    if a == 112 && b == 120 { return number_of(round(n * settings[0])) }
+    if a == 105 && b == 110 { return number_of(n * 72.0) }
+    if a == 109 && b == 109 { return number_of(n * (72.0 / 25.4)) }
+    if a == 99 && b == 109 { return number_of(n * (72.0 / 2.54)) }
+    if a == 118 && b == 119 { return number_of(n * settings[2]) }
+    if a == 118 && b == 104 { return number_of(n * settings[3]) }
+    text_of(s)
+}
+
+priv fn skip(d: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to && d[i] == 32 { i += 1 }
+    i
+}
+
+priv fn clamp(n: f64, most: f64) -> f64 { if n < 0.0 { 0.0 } else if n > most { most } else { n } }
+
+/// Puts a colour together from channels up to 255 and an alpha up to 1.
+priv fn color_of(r: f64, g: f64, b: f64, alpha: f64) -> Part {
+    let rgb: f64 = (r * 256.0 + g) * 256.0 + b
+    if alpha < 1.0 {
+        Part { kind: CLEAR, value: rgb * 256.0 + round(alpha * 255.0) }
+    } else { Part { kind: OPAQUE, value: rgb } }
+}
+
+/// The channel of a hue at a distance, as a whole number.
+priv fn channel(part: f64, base: f64) -> f64 {
+    let n: f64 = round((part + base) * 255.0)
+    if n < 0.0 { 0.0 - n } else { n }
+}
+
+priv fn from_hsl(hue: f64, saturation: f64, lightness: f64, alpha: f64) -> Part {
+    let h: f64 = round((hue + 360.0) - 360.0)
+    if h > 359.0 { h -= 360.0 }
+    let s: f64 = round(saturation) / 100.0
+    let l: f64 = round(lightness) / 100.0
+    let middle: f64 = 2.0 * l - 1.0
+    let chroma: f64 = (1.0 - (if middle < 0.0 { 0.0 - middle } else { middle })) * s
+    let prime: f64 = h / 60.0
+    let sector: u64 = prime.to_u64()
+    let within: f64 = prime - (sector / 2 * 2).to_f64() - 1.0
+    let second: f64 = chroma * (1.0 - (if within < 0.0 { 0.0 - within } else { within }))
+    let r: f64 = if sector == 0 || sector == 5 { chroma } else if sector == 1 || sector == 4 { second } else { 0.0 }
+    let g: f64 = if sector == 1 || sector == 2 { chroma } else if sector == 0 || sector == 3 { second } else { 0.0 }
+    let b: f64 = if sector == 3 || sector == 4 { chroma } else if sector == 2 || sector == 5 { second } else { 0.0 }
+    let base: f64 = l - chroma / 2.0
+    color_of(channel(r, base), channel(g, base), channel(b, base), alpha)
+}
+
+/// A colour. Only takes functions with commas; `failed` leaves others to JavaScript.
+priv fn color(d: [u8], whole: Span, mut parts: Parts) -> Part {
+    let s: Span = Span { from: skip(d, whole.from, whole.to), to: whole.to }
+    while s.to > s.from && d[s.to - 1] == 32 { s.to -= 1 }
+    let open: u64 = s.from
+    while open < s.to && d[open] != 40 { open += 1 }
+    let name: Span = Span { from: s.from, to: open }
+    let rgb: bool = says(d, name, b"rgb", true) || says(d, name, b"rgba", true)
+    let hsl: bool = says(d, name, b"hsl", true) || says(d, name, b"hsla", true)
+    if open == s.to || !rgb && !hsl { return text_of(s) }
+
+    let n: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let count: u64 = 0
+    let i: u64 = open + 1
+    let failed: bool = parts.failed
+    parts.failed = true
+    while count < 4 {
+        i = skip(d, i, s.to)
+        let end: u64 = number_end(d, i, s.to, true)
+        if end == i || end - i > 15 { return text_of(s) }
+        n[count] = parse(d, i, end)
+        if hsl && (count == 0 || count == 3) {
+            // No more than three digits before a point in a hue, and no needless zeros in an alpha
+            let whole_end: u64 = i
+            while whole_end < end && d[whole_end] != 46 { whole_end += 1 }
+            if whole_end - i > (if count == 0 { 3 } else { 1 }) { return text_of(s) }
+        }
+        i = end
+        if hsl && (count == 1 || count == 2) {
+            if i == s.to || d[i] != 37 { return text_of(s) }
+            i += 1
+        } else if rgb && count == 3 && i < s.to && d[i] == 37 {
+            n[3] *= 0.01
+            i += 1
+        } else if hsl && count == 0 && i + 3 < s.to && says(d, Span { from: i, to: i + 3 }, b"deg", true) { i += 3 }
+        i = skip(d, i, s.to)
+        count += 1
+        if i == s.to { return text_of(s) }
+        if d[i] == 41 { break }
+        if d[i] != 44 || count == 4 { return text_of(s) }
+        i += 1
+    }
+    if count < 3 || i + 1 != s.to || d[i] != 41 { return text_of(s) }
+    // Other hues have to be turned first
+    if hsl && !(n[0] >= 0.0 && n[0] < 360.0) { return text_of(s) }
+    parts.failed = failed
+
+    let alpha: f64 = clamp(n[3], 1.0)
+    if hsl { return from_hsl(n[0], clamp(n[1], 100.0), clamp(n[2], 100.0), alpha) }
+    color_of(round(clamp(n[0], 255.0)), round(clamp(n[1], 255.0)), round(clamp(n[2], 255.0)), alpha)
+}
+
+/// The next piece between spaces, from `at`. Empty at the end.
+priv fn piece(d: [u8], at: u64) -> Span {
+    let from: u64 = skip(d, at, d.len())
+    let to: u64 = from
+    while to < d.len() && d[to] != 32 { to += 1 }
+    Span { from: from, to: to }
+}
+
+/// Reads up to four pieces with one space between each. More than these fail if `strict`; so do
+/// other spaces, unless `loose`.
+priv fn pieces(d: [u8], mut found: [Span; 4], loose: bool, strict: bool, mut parts: Parts) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while true {
+        let s: Span = piece(d, at)
+        if !loose && (s.from != at || s.to == s.from) { parts.failed = true }
+        if s.to == s.from { break }
+        if count == 4 {
+            if strict { parts.failed = true }
+            break
+        }
+        found[count] = s
+        count += 1
+        if s.to == d.len() { break }
+        at = s.to + 1
+    }
+    if count == 0 { parts.failed = true }
+    count
+}
+
+/// A margin or padding: a length, a percentage or, if `auto`, that.
+priv fn box_side(d: [u8], s: Span, auto: bool, settings: [f64], mut parts: Parts) -> Part {
+    if auto && says(d, s, b"auto", false) { return word_of(WORD_AUTO) }
+    let part: Part = unit(d, s, settings)
+    let end: u64 = number_end(d, s.from, s.to, false)
+    if part.kind == TEXT && (end == s.from || end + 1 != s.to || d[end] != 37) { parts.failed = true }
+    part
+}
+
+/// A side of a position: its keywords are percentages.
+priv fn place(d: [u8], s: Span, settings: [f64]) -> Part {
+    if says(d, s, b"left", false) || says(d, s, b"top", false) { return word_of(WORD_START) }
+    if says(d, s, b"center", false) { return word_of(WORD_MIDDLE) }
+    if says(d, s, b"right", false) || says(d, s, b"bottom", false) { return word_of(WORD_END) }
+    unit(d, s, settings)
+}
+
+priv fn is_vertical(d: [u8], s: Span) -> bool { says(d, s, b"top", false) || says(d, s, b"bottom", false) }
+
+/// The style of a border: a word, `ABSENT` for none, or text for what is not one.
+priv fn border_style(d: [u8], s: Span) -> Part {
+    if says(d, s, b"dashed", true) { return word_of(WORD_DASHED) }
+    if says(d, s, b"dotted", true) { return word_of(WORD_DOTTED) }
+    if says(d, s, b"none", true) || says(d, s, b"hidden", true) { return Part { kind: ABSENT, value: 0.0 } }
+    if says(d, s, b"solid", true) || says(d, s, b"double", true) || says(d, s, b"groove", true) ||
+        says(d, s, b"ridge", true) || says(d, s, b"inset", true) || says(d, s, b"outset", true) {
+        return word_of(WORD_SOLID)
+    }
+    text_of(s)
+}
+
+/// The width, style and colour of a border, in any order. Parts that are not there are absent.
+priv fn border(d: [u8], settings: [f64], mut kinds: [u32], mut values: [f64], mut parts: Parts) {
+    let nothing: Part = Part { kind: ABSENT, value: 0.0 }
+    let width: Part = nothing
+    let style: Part = nothing
+    let shade: Part = nothing
+    let styled: bool = false
+    let i: u64 = skip(d, 0, d.len())
+    if i == d.len() { parts.failed = true }
+    while i < d.len() && !parts.failed {
+        let s: Span = Span { from: i, to: i }
+        while s.to < d.len() && d[s.to] != 32 && d[s.to] != 40 { s.to += 1 }
+        if s.to < d.len() && d[s.to] == 40 {
+            while s.to < d.len() && d[s.to] != 41 { s.to += 1 }
+            if s.to == d.len() || d[s.from] == 40 {
+                parts.failed = true
+                return
+            }
+            s.to += 1
+        }
+        let length: Part = unit(d, s, settings)
+        let look: Part = border_style(d, s)
+        if length.kind == NUMBER {
+            if width.kind != ABSENT { parts.failed = true }
+            width = length
+        } else if look.kind != TEXT {
+            if styled { parts.failed = true }
+            styled = true
+            style = look
+        } else {
+            if shade.kind != ABSENT { parts.failed = true }
+            shade = color(d, s, mut parts)
+        }
+        i = skip(d, s.to, d.len())
+    }
+    // No border has no width
+    if styled && style.kind == ABSENT { width = number_of(0.0) }
+    add(mut kinds, mut values, mut parts, width)
+    add(mut kinds, mut values, mut parts, style)
+    add(mut kinds, mut values, mut parts, shade)
+}
+
+/// The number at the start of an argument of a transform, whose unit may only be letters or a
+/// percent sign. `angle` turns radians into degrees.
+priv fn argument(d: [u8], s: Span, angle: bool, mut parts: Parts) -> f64 {
+    let end: u64 = number_end(d, s.from, s.to, false)
+    if end == s.from {
+        parts.failed = true
+        return 0.0
+    }
+    for i in end..s.to {
+        let c: u8 = lower(d[i])
+        if !(c >= 97 && c <= 122) && !(c == 37 && i == end && i + 1 == s.to) { parts.failed = true }
+    }
+    let n: f64 = parse(d, s.from, end)
+    if angle && says(d, Span { from: end, to: s.to }, b"rad", false) { n * 180.0 / PI } else { n }
+}
+
+/// The place of a transform in `OPERATIONS` of src/text.ts, or 99.
+priv fn operation(d: [u8], s: Span) -> u64 {
+    if says(d, s, b"scale", false) { return 0 }
+    if says(d, s, b"scaleX", false) { return 1 }
+    if says(d, s, b"scaleY", false) { return 2 }
+    if says(d, s, b"translate", false) { return 3 }
+    if says(d, s, b"translateX", false) { return 4 }
+    if says(d, s, b"translateY", false) { return 5 }
+    if says(d, s, b"rotate", false) { return 6 }
+    if says(d, s, b"skew", false) { return 7 }
+    if says(d, s, b"skewX", false) { return 8 }
+    if says(d, s, b"skewY", false) { return 9 }
+    if says(d, s, b"matrix", false) { return 10 }
+    99
+}
+
+/// Transforms, each as its operation and then its numbers.
+priv fn transforms(d: [u8], mut kinds: [u32], mut values: [f64], mut parts: Parts) {
+    let i: u64 = skip(d, 0, d.len())
+    if i == d.len() { parts.failed = true }
+    while i < d.len() && !parts.failed {
+        let name: Span = Span { from: i, to: i }
+        while name.to < d.len() && d[name.to] != 40 { name.to += 1 }
+        let code: u64 = operation(d, name)
+        let close: u64 = name.to
+        while close < d.len() && d[close] != 41 { close += 1 }
+        if code == 99 || close == d.len() {
+            parts.failed = true
+            return
+        }
+        let n: [f64; 6] = [0.0; 6]
+        let count: u64 = 0
+        let split: u8 = 32
+        for k in name.to..close { if d[k] == 44 { split = 44 } }
+        let at: u64 = name.to + 1
+        while at <= close {
+            let s: Span = Span { from: at, to: at }
+            while s.to < close && d[s.to] != split { s.to += 1 }
+            at = s.to + 1
+            s.from = skip(d, s.from, s.to)
+            while s.to > s.from && d[s.to - 1] == 32 { s.to -= 1 }
+            if count == 6 {
+                parts.failed = true
+                return
+            }
+            n[count] = argument(d, s, code >= 7 && code <= 9 || code == 6 && count == 0, mut parts)
+            count += 1
+        }
+
+        let kind: u64 = code
+        if code == 0 && count == 1 { n[1] = n[0] }
+        if code == 1 || code == 2 { kind = 0 }
+        if code == 4 || code == 5 { kind = 3 }
+        if code == 8 || code == 9 { kind = 7 }
+        if code == 1 { n[1] = 1.0 }
+        if code == 4 || code == 8 { n[1] = 0.0 }
+        if code == 2 || code == 5 || code == 9 {
+            n[1] = n[0]
+            n[0] = if code == 2 { 1.0 } else { 0.0 }
+        }
+        if code == 3 && count < 2 { parts.failed = true }
+        let shown: u64 = if code == 6 { 3 } else if code == 7 || code == 10 { count } else { 2 }
+        if code == 6 {
+            for k in count..3 { n[k] = 0.0 }
+        }
+        add(mut kinds, mut values, mut parts, Part { kind: OPERATION, value: kind.to_f64() })
+        for k in 0..shown { add(mut kinds, mut values, mut parts, number_of(n[k])) }
+
+        i = close + 1
+        if i < d.len() && (d[i] == 32 || d[i] == 44) { i += 1 }
+        i = skip(d, i, d.len())
+    }
+}
+
+/// Resolves the value of a style. Returns how many parts it has, or 0 to leave it to JavaScript.
+@export("text_style")
+pub fn text_style(d: [u8], settings: [f64], mut kinds: [u32], mut values: [f64], kind: u32) -> u32 {
+    let parts: Parts = Parts { count: 0, failed: false }
+    let whole: Span = Span { from: 0, to: d.len() }
+    let s: [Span; 4] = [whole; 4]
+    match kind {
+        STYLE_UNIT => { add(mut kinds, mut values, mut parts, unit(d, whole, settings)) }
+        STYLE_COLOR => {
+            let part: Part = color(d, whole, mut parts)
+            add(mut kinds, mut values, mut parts, part)
+        }
+        STYLE_BOX | STYLE_BOX_AUTO => {
+            let count: u64 = pieces(d, mut s, true, true, mut parts)
+            if parts.failed { return 0 }
+            for i in 0..count {
+                let part: Part = box_side(d, s[i], kind == STYLE_BOX_AUTO, settings, mut parts)
+                add(mut kinds, mut values, mut parts, part)
+            }
+        }
+        STYLE_BORDER => { border(d, settings, mut kinds, mut values, mut parts) }
+        STYLE_FLEX => {
+            if says(d, whole, b"auto", false) || says(d, whole, b"none", false) || says(d, whole, b"initial", false) {
+                add(mut kinds, mut values, mut parts, number_of(if d[0] == 97 { 1.0 } else { 0.0 }))
+                add(mut kinds, mut values, mut parts, number_of(if d[0] == 110 { 0.0 } else { 1.0 }))
+                add(mut kinds, mut values, mut parts, word_of(WORD_AUTO))
+            } else {
+                let count: u64 = pieces(d, mut s, false, false, mut parts)
+                if parts.failed { return 0 }
+                for i in 0..2 {
+                    if i >= count {
+                        add(mut kinds, mut values, mut parts, number_of(1.0))
+                    } else if number_end(d, s[i].from, s[i].to, false) != s[i].to { return 0 } else {
+                        add(mut kinds, mut values, mut parts, number_of(parse(d, s[i].from, s[i].to)))
+                    }
+                }
+                add(mut kinds, mut values, mut parts, if count > 2 { unit(d, s[2], settings) } else { number_of(0.0) })
+            }
+        }
+        STYLE_GAP => {
+            let count: u64 = pieces(d, mut s, false, false, mut parts)
+            if parts.failed { return 0 }
+            add(mut kinds, mut values, mut parts, unit(d, s[0], settings))
+            add(mut kinds, mut values, mut parts, unit(d, s[if count > 1 { 1 } else { 0 }], settings))
+        }
+        STYLE_POSITION | STYLE_ORIGIN => {
+            let count: u64 = pieces(d, mut s, false, false, mut parts)
+            if parts.failed { return 0 }
+            let first: Part = place(d, s[0], settings)
+            let second: Part = if count > 1 { place(d, s[1], settings) } else { word_of(WORD_MIDDLE) }
+            let turned: bool = is_vertical(d, s[0]) && (count == 1 || kind == STYLE_ORIGIN)
+            // Which of two verticals comes first is up to the sort in JavaScript
+            if turned && count > 1 && is_vertical(d, s[1]) { return 0 }
+            add(mut kinds, mut values, mut parts, if turned { second } else { first })
+            add(mut kinds, mut values, mut parts, if turned { first } else { second })
+        }
+        STYLE_TRANSFORM => { transforms(d, mut kinds, mut values, mut parts) }
+        _ => {}
+    }
+    if parts.failed { 0 } else { parts.count.to_u32() }
+}

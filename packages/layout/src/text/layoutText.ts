@@ -114,7 +114,7 @@ const layoutText = (
   const options = getLayoutOptions(fontStore, node);
   const lines = engine(attributedString, container, options);
 
-  return lines.reduce((acc, line) => [...acc, ...line], []);
+  return lines.flat();
 };
 
 export default layoutText;

@@ -1,0 +1,463 @@
+// Flexbox layout engine: a port of Yoga v3.2.1.
+// Copyright (c) Meta Platforms, Inc. and affiliates. MIT licensed; see NOTICE.md.
+namespace flexcore
+
+// A node is STRIDE slots in two parallel arrays: `f` (floats) and `u` (integers).
+// A node handle is the offset of its first slot. Handle 0 means "no node".
+// Keep these offsets in step with src/record.ts.
+
+// Style lengths: value in `f`, unit in `u`, at the same offset. Edge order is
+// left, top, right, bottom, start, end, horizontal, vertical, all.
+const MARGIN: u64 = 0
+const POSITION: u64 = 9
+const PADDING: u64 = 18
+const BORDER: u64 = 27
+const GAP: u64 = 36
+const DIM: u64 = 39
+const MIN_DIM: u64 = 41
+const MAX_DIM: u64 = 43
+const BASIS: u64 = 45
+/// Width and height after `min == max` is folded in.
+const USED_DIM: u64 = 46
+
+// Float-only slots.
+const FLEX: u64 = 48
+const GROW: u64 = 49
+const SHRINK: u64 = 50
+const ASPECT: u64 = 51
+const OUT_BASIS: u64 = 52
+const OUT_DIM: u64 = 53
+const MEASURED: u64 = 55
+const OUT_POSITION: u64 = 57
+const OUT_MARGIN: u64 = 61
+const OUT_BORDER: u64 = 65
+const OUT_PADDING: u64 = 69
+/// Cache entry 0 is the layout; entries 1 to 8 are measurements. Each entry is
+/// available width, available height, computed width, computed height.
+const CACHE: u64 = 73
+
+// Integer-only slots.
+const DIRECTION: u64 = 48
+const FLEX_DIRECTION: u64 = 49
+const JUSTIFY: u64 = 50
+const ALIGN_CONTENT: u64 = 51
+const ALIGN_ITEMS: u64 = 52
+const ALIGN_SELF: u64 = 53
+const POSITION_TYPE: u64 = 54
+const WRAP: u64 = 55
+const OVERFLOW: u64 = 56
+const DISPLAY: u64 = 57
+const BOX_SIZING: u64 = 58
+const FLAGS: u64 = 59
+const FIRST_CHILD: u64 = 60
+const NEXT: u64 = 61
+const CHILD_COUNT: u64 = 62
+const LINE: u64 = 63
+const GENERATION: u64 = 64
+const BASIS_GENERATION: u64 = 65
+const LAST_OWNER_DIRECTION: u64 = 66
+const CACHE_COUNT: u64 = 67
+const OUT_DIRECTION: u64 = 68
+const HAD_OVERFLOW: u64 = 69
+const DIRTY: u64 = 70
+const NEW_LAYOUT: u64 = 71
+/// Width mode and height mode of each cache entry.
+const CACHE_MODE: u64 = 73
+
+const MAX_MEASUREMENTS: u32 = 8
+
+const FLAG_MEASURE: u32 = 1
+const FLAG_HAS_OWNER: u32 = 2
+const FLAG_REFERENCE_BASELINE: u32 = 4
+const FLAG_CONTAINING_BLOCK: u32 = 8
+
+const POINT: u32 = 1
+const PERCENT: u32 = 2
+const AUTO: u32 = 3
+
+const LTR: u32 = 1
+const RTL: u32 = 2
+
+const COLUMN: u32 = 0
+const COLUMN_REVERSE: u32 = 1
+const ROW: u32 = 2
+const ROW_REVERSE: u32 = 3
+
+const LEFT: u64 = 0
+const TOP: u64 = 1
+const RIGHT: u64 = 2
+const BOTTOM: u64 = 3
+
+const WIDTH: u64 = 0
+const HEIGHT: u64 = 1
+
+const ALIGN_AUTO: u32 = 0
+const ALIGN_START: u32 = 1
+const ALIGN_CENTER: u32 = 2
+const ALIGN_END: u32 = 3
+const ALIGN_STRETCH: u32 = 4
+const ALIGN_BASELINE: u32 = 5
+const ALIGN_BETWEEN: u32 = 6
+const ALIGN_AROUND: u32 = 7
+const ALIGN_EVENLY: u32 = 8
+
+const JUSTIFY_START: u32 = 0
+const JUSTIFY_CENTER: u32 = 1
+const JUSTIFY_END: u32 = 2
+const JUSTIFY_BETWEEN: u32 = 3
+const JUSTIFY_AROUND: u32 = 4
+const JUSTIFY_EVENLY: u32 = 5
+
+const STATIC: u32 = 0
+const ABSOLUTE: u32 = 2
+
+const NO_WRAP: u32 = 0
+const WRAP_REVERSE: u32 = 2
+
+const SCROLL: u32 = 2
+const HIDDEN_DISPLAY: u32 = 1
+const CONTENT_BOX: u32 = 1
+
+// Sizing modes.
+const STRETCH_FIT: u32 = 0
+const MAX_CONTENT: u32 = 1
+const FIT_CONTENT: u32 = 2
+
+const ERRATA_STRETCH_BASIS: u32 = 1
+const ERRATA_ABSOLUTE_EXCLUDES_PADDING: u32 = 2
+const ERRATA_ABSOLUTE_PERCENT_INNER: u32 = 4
+
+const NAN: f32 = std.f32.NAN
+
+/// Settings shared by one layout run.
+@derive(Copy)
+pub struct Run {
+    generation: u32
+    errata: u32
+    web_defaults: bool
+    web_basis: bool
+    scale: f32
+}
+
+@inline
+priv fn defined(x: f32) -> bool { x == x }
+
+@inline
+priv fn undefined(x: f32) -> bool { x != x }
+
+@inline
+priv fn max_or(a: f32, b: f32) -> f32 {
+    if a == a && b == b {
+        if a < b { b } else { a }
+    } else if a != a { b } else { a }
+}
+
+@inline
+priv fn min_or(a: f32, b: f32) -> f32 {
+    if a == a && b == b {
+        if b < a { b } else { a }
+    } else if a != a { b } else { a }
+}
+
+@inline
+priv fn close(a: f32, b: f32) -> bool {
+    if a == a && b == b {
+        let d: f32 = a - b
+        let m: f32 = if d < 0.0 { -d } else { d }
+        m < 0.0001
+    } else { a != a && b != b }
+}
+
+@inline
+priv fn is_row(axis: u32) -> bool { axis >= ROW }
+
+@inline
+priv fn dim_of(axis: u32) -> u64 { if axis >= ROW { WIDTH } else { HEIGHT } }
+
+@inline
+priv fn resolve_axis(axis: u32, direction: u32) -> u32 {
+    if direction == RTL && axis >= ROW { ROW + ROW_REVERSE - axis } else { axis }
+}
+
+@inline
+priv fn cross_axis(axis: u32, direction: u32) -> u32 {
+    if axis >= ROW { COLUMN } else { resolve_axis(ROW, direction) }
+}
+
+@inline
+priv fn flex_start(axis: u32) -> u64 {
+    if axis == COLUMN { TOP } else if axis == ROW { LEFT } else if axis == COLUMN_REVERSE { BOTTOM } else { RIGHT }
+}
+
+@inline
+priv fn flex_end(axis: u32) -> u64 {
+    if axis == COLUMN { BOTTOM } else if axis == ROW { RIGHT } else if axis == COLUMN_REVERSE { TOP } else { LEFT }
+}
+
+@inline
+priv fn inline_start(axis: u32, direction: u32) -> u64 {
+    if axis >= ROW { if direction == RTL { RIGHT } else { LEFT } } else { TOP }
+}
+
+@inline
+priv fn inline_end(axis: u32, direction: u32) -> u64 {
+    if axis >= ROW { if direction == RTL { LEFT } else { RIGHT } } else { BOTTOM }
+}
+
+/// The slot that supplies a physical edge once shorthands are applied.
+@overflow(wrap)
+priv fn edge_slot(u: [u32], base: u64, edge: u64, direction: u32) -> u64 {
+    if edge == LEFT || edge == RIGHT {
+        if direction == LTR || direction == RTL {
+            let logical: u64 = if (edge == LEFT) == (direction == LTR) { 4 } else { 5 }
+            if u[base + logical] != 0 { return base + logical }
+        }
+        if u[base + edge] != 0 { return base + edge }
+        if u[base + 6] != 0 { return base + 6 }
+    } else {
+        if u[base + edge] != 0 { return base + edge }
+        if u[base + 7] != 0 { return base + 7 }
+    }
+    base + 8
+}
+
+@inline
+priv fn length(f: [f32], u: [u32], slot: u64, reference: f32) -> f32 {
+    let unit: u32 = u[slot]
+    if unit == POINT { f[slot] } else if unit == PERCENT { f[slot] * reference * 0.01 } else { NAN }
+}
+
+@inline
+@overflow(wrap)
+priv fn margin_at(f: [f32], u: [u32], n: u64, edge: u64, direction: u32, width: f32) -> f32 {
+    let v: f32 = length(f, u, edge_slot(u, n + MARGIN, edge, direction), width)
+    if v == v { v } else { 0.0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn position_at(f: [f32], u: [u32], n: u64, edge: u64, direction: u32, size: f32) -> f32 {
+    let v: f32 = length(f, u, edge_slot(u, n + POSITION, edge, direction), size)
+    if v == v { v } else { 0.0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn position_unit(u: [u32], n: u64, edge: u64, direction: u32) -> u32 {
+    u[edge_slot(u, n + POSITION, edge, direction)]
+}
+
+/// Whether an inset is set to something other than `auto`.
+@inline
+priv fn has_inset(u: [u32], n: u64, edge: u64, direction: u32) -> bool {
+    let unit: u32 = position_unit(u, n, edge, direction)
+    unit != 0 && unit != AUTO
+}
+
+@inline
+@overflow(wrap)
+priv fn padding_at(f: [f32], u: [u32], n: u64, edge: u64, direction: u32, width: f32) -> f32 {
+    max_or(length(f, u, edge_slot(u, n + PADDING, edge, direction), width), 0.0)
+}
+
+@inline
+@overflow(wrap)
+priv fn border_at(f: [f32], u: [u32], n: u64, edge: u64, direction: u32) -> f32 {
+    max_or(length(f, u, edge_slot(u, n + BORDER, edge, direction), 0.0), 0.0)
+}
+
+@inline
+@overflow(wrap)
+priv fn margin_auto(u: [u32], n: u64, edge: u64, direction: u32) -> bool {
+    u[edge_slot(u, n + MARGIN, edge, direction)] == AUTO
+}
+
+priv fn margin_for_axis(f: [f32], u: [u32], n: u64, axis: u32, width: f32) -> f32 {
+    margin_at(f, u, n, inline_start(axis, LTR), LTR, width) + margin_at(f, u, n, inline_end(axis, LTR), LTR, width)
+}
+
+priv fn border_for_axis(f: [f32], u: [u32], n: u64, axis: u32) -> f32 {
+    border_at(f, u, n, inline_start(axis, LTR), LTR) + border_at(f, u, n, inline_end(axis, LTR), LTR)
+}
+
+priv fn inset_at(f: [f32], u: [u32], n: u64, edge: u64, direction: u32, width: f32) -> f32 {
+    padding_at(f, u, n, edge, direction, width) + border_at(f, u, n, edge, direction)
+}
+
+/// Padding plus border along an axis.
+priv fn inset_for_axis(f: [f32], u: [u32], n: u64, axis: u32, direction: u32, width: f32) -> f32 {
+    inset_at(f, u, n, inline_start(axis, direction), direction, width)
+        + inset_at(f, u, n, inline_end(axis, direction), direction, width)
+}
+
+@overflow(wrap)
+priv fn gap_for_axis(f: [f32], u: [u32], n: u64, axis: u32, size: f32) -> f32 {
+    let own: u64 = n + GAP + (if axis >= ROW { 0 } else { 1 })
+    let slot: u64 = if u[own] != 0 { own } else { n + GAP + 2 }
+    max_or(length(f, u, slot, size), 0.0)
+}
+
+/// Resolves a width or height style, adding padding and border for `content-box`.
+@overflow(wrap)
+priv fn sized(f: [f32], u: [u32], n: u64, slot: u64, dim: u64, direction: u32, reference: f32, width: f32) -> f32 {
+    let v: f32 = length(f, u, slot, reference)
+    if u[n + BOX_SIZING] != CONTENT_BOX { return v }
+    let axis: u32 = if dim == WIDTH { ROW } else { COLUMN }
+    let extra: f32 = inset_at(f, u, n, flex_start(axis), direction, width)
+        + inset_at(f, u, n, flex_end(axis), direction, width)
+    v + (if extra == extra { extra } else { 0.0 })
+}
+
+@inline
+@overflow(wrap)
+priv fn min_size(f: [f32], u: [u32], n: u64, dim: u64, direction: u32, reference: f32, width: f32) -> f32 {
+    sized(f, u, n, n + MIN_DIM + dim, dim, direction, reference, width)
+}
+
+@inline
+@overflow(wrap)
+priv fn max_size(f: [f32], u: [u32], n: u64, dim: u64, direction: u32, reference: f32, width: f32) -> f32 {
+    sized(f, u, n, n + MAX_DIM + dim, dim, direction, reference, width)
+}
+
+@inline
+@overflow(wrap)
+priv fn used_size(f: [f32], u: [u32], n: u64, dim: u64, direction: u32, reference: f32, width: f32) -> f32 {
+    sized(f, u, n, n + USED_DIM + dim, dim, direction, reference, width)
+}
+
+@inline
+@overflow(wrap)
+priv fn definite(f: [f32], u: [u32], n: u64, dim: u64, owner: f32) -> bool {
+    length(f, u, n + USED_DIM + dim, owner) >= 0.0
+}
+
+/// Folds an equal minimum and maximum into the used width and height.
+@overflow(wrap)
+priv fn process_dimensions(mut f: [f32], mut u: [u32], n: u64) {
+    for d in 0..2 {
+        let hi: u64 = n + MAX_DIM + d
+        let lo: u64 = n + MIN_DIM + d
+        let from: u64 = if u[hi] != 0 && u[hi] == u[lo] && close(f[hi], f[lo]) { hi } else { n + DIM + d }
+        f[n + USED_DIM + d] = f[from]
+        u[n + USED_DIM + d] = u[from]
+    }
+}
+
+@overflow(wrap)
+priv fn flex_basis(f: [f32], u: [u32], n: u64, c: Run, direction: u32, axis: u32, reference: f32, width: f32) -> f32 {
+    let unit: u32 = u[n + BASIS]
+    let v: f32 = if unit == POINT || unit == PERCENT {
+        length(f, u, n + BASIS, reference)
+    } else if f[n + FLEX] > 0.0 && !c.web_defaults { 0.0 } else { NAN }
+    if u[n + BOX_SIZING] != CONTENT_BOX { return v }
+    let row: u32 = if axis >= ROW { ROW } else { COLUMN }
+    let extra: f32 = inset_at(f, u, n, flex_start(row), direction, width)
+        + inset_at(f, u, n, flex_end(row), direction, width)
+    v + (if extra == extra { extra } else { 0.0 })
+}
+
+@overflow(wrap)
+priv fn grow_of(f: [f32], u: [u32], n: u64) -> f32 {
+    if u[n + FLAGS] & FLAG_HAS_OWNER == 0 { return 0.0 }
+    let g: f32 = f[n + GROW]
+    if g == g { return g }
+    if f[n + FLEX] > 0.0 { f[n + FLEX] } else { 0.0 }
+}
+
+@overflow(wrap)
+priv fn shrink_of(f: [f32], u: [u32], n: u64, c: Run) -> f32 {
+    if u[n + FLAGS] & FLAG_HAS_OWNER == 0 { return 0.0 }
+    let s: f32 = f[n + SHRINK]
+    if s == s { return s }
+    if c.web_defaults { return 1.0 }
+    if f[n + FLEX] < 0.0 { 0.0 - f[n + FLEX] } else { 0.0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn flexible(f: [f32], u: [u32], n: u64, c: Run) -> bool {
+    u[n + POSITION_TYPE] != ABSOLUTE && (grow_of(f, u, n) != 0.0 || shrink_of(f, u, n, c) != 0.0)
+}
+
+@inline
+@overflow(wrap)
+priv fn direction_of(u: [u32], n: u64, owner: u32) -> u32 {
+    let own: u32 = u[n + DIRECTION]
+    if own != 0 { own } else if owner != 0 { owner } else { LTR }
+}
+
+@inline
+@overflow(wrap)
+priv fn align_of(u: [u32], n: u64, child: u64) -> u32 {
+    let own: u32 = u[child + ALIGN_SELF]
+    let a: u32 = if own == ALIGN_AUTO { u[n + ALIGN_ITEMS] } else { own }
+    if a == ALIGN_BASELINE && u[n + FLEX_DIRECTION] < ROW { ALIGN_START } else { a }
+}
+
+/// Clamps a size to the minimum and maximum.
+priv fn clamp_size(f: [f32], u: [u32], n: u64, direction: u32, axis: u32, v: f32, size: f32, width: f32) -> f32 {
+    let dim: u64 = dim_of(axis)
+    let hi: f32 = max_size(f, u, n, dim, direction, size, width)
+    if hi >= 0.0 && v > hi { return hi }
+    let lo: f32 = min_size(f, u, n, dim, direction, size, width)
+    if lo >= 0.0 && v < lo { return lo }
+    v
+}
+
+/// Clamps a size, and keeps it at least as large as padding plus border.
+priv fn bound(f: [f32], u: [u32], n: u64, axis: u32, direction: u32, v: f32, size: f32, width: f32) -> f32 {
+    max_or(clamp_size(f, u, n, direction, axis, v, size, width), inset_for_axis(f, u, n, axis, direction, width))
+}
+
+@inline
+@overflow(wrap)
+priv fn outer_size(f: [f32], u: [u32], n: u64, axis: u32, width: f32) -> f32 {
+    f[n + MEASURED + dim_of(axis)] + margin_for_axis(f, u, n, axis, width)
+}
+
+/// Whether a child takes part in the line, rather than being hidden or absolute.
+@inline
+@overflow(wrap)
+priv fn in_flow(u: [u32], n: u64) -> bool {
+    u[n + DISPLAY] != HIDDEN_DISPLAY && u[n + POSITION_TYPE] != ABSOLUTE
+}
+
+@inline
+@overflow(wrap)
+priv fn next_of(u: [u32], n: u64) -> u64 { u[n + NEXT].to_u64() }
+
+@inline
+@overflow(wrap)
+priv fn first_of(u: [u32], n: u64) -> u64 { u[n + FIRST_CHILD].to_u64() }
+
+@overflow(wrap)
+priv fn baseline_of(f: [f32], u: [u32], n: u64) -> f32 {
+    let pick: u64 = 0
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        if u[ch + LINE] > 0 { break }
+        if u[ch + POSITION_TYPE] != ABSOLUTE {
+            if align_of(u, n, ch) == ALIGN_BASELINE || u[ch + FLAGS] & FLAG_REFERENCE_BASELINE != 0 {
+                pick = ch
+                break
+            }
+            if pick == 0 { pick = ch }
+        }
+        ch = next_of(u, ch)
+    }
+    if pick == 0 { return f[n + MEASURED + HEIGHT] }
+    baseline_of(f, u, pick) + f[pick + OUT_POSITION + TOP]
+}
+
+@overflow(wrap)
+priv fn is_baseline_layout(u: [u32], n: u64) -> bool {
+    if u[n + FLEX_DIRECTION] < ROW { return false }
+    if u[n + ALIGN_ITEMS] == ALIGN_BASELINE { return true }
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        if u[ch + POSITION_TYPE] != ABSOLUTE && u[ch + ALIGN_SELF] == ALIGN_BASELINE { return true }
+        ch = next_of(u, ch)
+    }
+    false
+}

@@ -1,6 +1,7 @@
 import * as P from '@react-pdf/primitives';
 import { isNil, compose } from '@react-pdf/fns';
 import FontStore from '@react-pdf/font';
+import { SafeStyle } from '@react-pdf/stylesheet';
 
 import getMargin from '../node/getMargin';
 import getPadding from '../node/getPadding';
@@ -80,51 +81,66 @@ const setNodeHeight = (node: SafeNode) => {
   return setHeight(value);
 };
 
+// Styles that are left alone in the yoga node when they have no value
+const SETTERS: [
+  keyof SafeStyle,
+  (value: any) => (node: SafeNode) => SafeNode,
+][] = [
+  ['columnGap', setColumnGap],
+  ['rowGap', setRowGap],
+  ['flexBasis', setFlexBasis],
+  ['aspectRatio', setAspectRatio],
+  ['overflow', setOverflow],
+  ['justifyContent', setJustifyContent],
+  ['borderLeftWidth', setBorderLeft],
+  ['borderBottomWidth', setBorderBottom],
+  ['borderRightWidth', setBorderRight],
+  ['borderTopWidth', setBorderTop],
+  ['left', setPositionLeft],
+  ['bottom', setPositionBottom],
+  ['right', setPositionRight],
+  ['top', setPositionTop],
+  ['position', setPositionType],
+  ['paddingLeft', setPaddingLeft],
+  ['paddingBottom', setPaddingBottom],
+  ['paddingRight', setPaddingRight],
+  ['paddingTop', setPaddingTop],
+  ['marginLeft', setMarginLeft],
+  ['marginBottom', setMarginBottom],
+  ['marginRight', setMarginRight],
+  ['marginTop', setMarginTop],
+  ['maxHeight', setMaxHeight],
+  ['minHeight', setMinHeight],
+  ['maxWidth', setMaxWidth],
+  ['minWidth', setMinWidth],
+  ['width', setWidth],
+];
+
 /**
  * Set styles valeus into yoga node before layout calculation
  *
  * @param node
  */
 const setYogaValues = (node: SafeNode) => {
-  compose(
-    setNodeHeight(node),
-    setWidth(node.style.width),
-    setMinWidth(node.style.minWidth),
-    setMaxWidth(node.style.maxWidth),
-    setMinHeight(node.style.minHeight),
-    setMaxHeight(node.style.maxHeight),
-    setMarginTop(node.style.marginTop),
-    setMarginRight(node.style.marginRight),
-    setMarginBottom(node.style.marginBottom),
-    setMarginLeft(node.style.marginLeft),
-    setPaddingTop(node.style.paddingTop),
-    setPaddingRight(node.style.paddingRight),
-    setPaddingBottom(node.style.paddingBottom),
-    setPaddingLeft(node.style.paddingLeft),
-    setPositionType(node.style.position),
-    setPositionTop(node.style.top),
-    setPositionRight(node.style.right),
-    setPositionBottom(node.style.bottom),
-    setPositionLeft(node.style.left),
-    setBorderTop(node.style.borderTopWidth),
-    setBorderRight(node.style.borderRightWidth),
-    setBorderBottom(node.style.borderBottomWidth),
-    setBorderLeft(node.style.borderLeftWidth),
-    setDisplay(node.style.display),
-    setFlexDirection(node.style.flexDirection),
-    setAlignSelf(node.style.alignSelf),
-    setAlignContent(node.style.alignContent),
-    setAlignItems(node.style.alignItems),
-    setJustifyContent(node.style.justifyContent),
-    setFlexWrap(node.style.flexWrap),
-    setOverflow(node.style.overflow),
-    setAspectRatio(node.style.aspectRatio),
-    setFlexBasis(node.style.flexBasis),
-    setFlexGrow(node.style.flexGrow),
-    setFlexShrink(node.style.flexShrink),
-    setRowGap(node.style.rowGap),
-    setColumnGap(node.style.columnGap),
-  )(node);
+  const { style } = node;
+
+  // These have a default
+  setFlexShrink(style.flexShrink)(node);
+  setFlexGrow(style.flexGrow)(node);
+  setFlexWrap(style.flexWrap)(node);
+  setAlignItems(style.alignItems)(node);
+  setAlignContent(style.alignContent)(node);
+  setAlignSelf(style.alignSelf)(node);
+  setFlexDirection(style.flexDirection)(node);
+  setDisplay(style.display)(node);
+
+  for (let i = 0; i < SETTERS.length; i += 1) {
+    const [key, set] = SETTERS[i];
+    const value = style[key];
+    if (!isNil(value)) set(value)(node);
+  }
+
+  setNodeHeight(node)(node);
 };
 
 /**
@@ -210,58 +226,91 @@ const calculateLayout = (page: SafePageNode) => {
 };
 
 /**
- * Saves Yoga layout result into 'box' attribute of node
+ * Copies a node leaving its yoga node behind. Deleting the key from a copy
+ * instead would turn it into a slow dictionary object.
+ *
+ * @param node
+ * @returns Node without yoga node
+ */
+const omitYogaNode = (node: SafeNode): SafeNode => {
+  const result = {} as SafeNode;
+
+  for (const key of Object.keys(node)) {
+    if (key !== 'yogaNode') result[key] = node[key];
+  }
+
+  return result;
+};
+
+const computed: number[] = new Array(18).fill(0);
+
+/**
+ * Get Yoga computed layout. Paddings and margins that are zero come from the
+ * previous box or the style, where these have them.
+ *
+ * @param node
+ * @returns Box
+ */
+const getBox = (node: SafeNode): Box => {
+  const { yogaNode } = node;
+
+  if (!yogaNode) {
+    return Object.assign(
+      getPadding(node),
+      getMargin(node),
+      getBorderWidth(node),
+      getPosition(node),
+      getDimension(node),
+    ) as Box;
+  }
+
+  yogaNode.readComputed(computed);
+
+  const c = computed;
+  const box: any = node.box || {};
+  const style: any = node.style || {};
+
+  return {
+    paddingTop: c[13] || box.paddingTop || style.paddingTop || 0,
+    paddingRight: c[14] || box.paddingRight || style.paddingRight || 0,
+    paddingBottom: c[15] || box.paddingBottom || style.paddingBottom || 0,
+    paddingLeft: c[12] || box.paddingLeft || style.paddingLeft || 0,
+    marginTop: c[5] || box.marginTop || style.marginTop || 0,
+    marginRight: c[6] || box.marginRight || style.marginRight || 0,
+    marginBottom: c[7] || box.marginBottom || style.marginBottom || 0,
+    marginLeft: c[4] || box.marginLeft || style.marginLeft || 0,
+    borderTopWidth: c[9],
+    borderRightWidth: c[10],
+    borderBottomWidth: c[11],
+    borderLeftWidth: c[8],
+    top: c[1] || 0,
+    right: c[2] || 0,
+    bottom: c[3] || 0,
+    left: c[0] || 0,
+    width: c[16],
+    height: c[17],
+  } as Box;
+};
+
+/**
+ * Saves Yoga layout result into 'box' attribute of node, and drops its yoga node
  *
  * @param node
  * @returns Node with box data
  */
-const persistDimensions = (node: SafeNode) => {
-  if (isTextInstance(node)) return node;
+const persistDimensions = (node: SafeNode): SafeNode => {
+  const newNode = omitYogaNode(node);
 
-  const box: Box = Object.assign(
-    getPadding(node),
-    getMargin(node),
-    getBorderWidth(node),
-    getPosition(node),
-    getDimension(node),
-  );
+  if (isTextInstance(node)) return newNode;
 
-  const newNode = Object.assign({}, node, { box });
+  newNode.box = getBox(node);
 
-  if (!node.children) return newNode;
+  if (node.children) {
+    // @ts-expect-error children keep their types
+    newNode.children = node.children.map(persistDimensions);
+  }
 
-  const children = node.children.map(persistDimensions);
-
-  return Object.assign({}, newNode, { children });
-};
-
-/**
- * Removes yoga node from document tree
- *
- * @param node
- * @returns Node without yoga node
- */
-const destroyYogaNodes = (node: SafeNode): SafeNode => {
-  const newNode = Object.assign({}, node);
-
-  delete newNode.yogaNode;
-
-  if (!node.children) return newNode;
-
-  const children = node.children.map(destroyYogaNodes);
-
-  return Object.assign({}, newNode, { children });
-};
-
-/**
- * Free yoga node from document tree
- *
- * @param node
- * @returns Node without yoga node
- */
-const freeYogaNodes = (node: SafeNode) => {
-  if (node.yogaNode) node.yogaNode.freeRecursive();
-  return node;
+  return newNode;
 };
 
 /**
@@ -279,13 +328,15 @@ export const resolvePageDimensions = (
 ) => {
   if (isNil(page)) return null;
 
-  return compose(
-    destroyYogaNodes,
-    freeYogaNodes,
-    persistDimensions,
-    calculateLayout,
-    createYogaNodes(page, fontStore, yoga),
-  )(page);
+  const layoutPage = createYogaNodes(page, fontStore, yoga)(page);
+
+  calculateLayout(layoutPage as SafePageNode);
+
+  const result = persistDimensions(layoutPage);
+
+  layoutPage.yogaNode?.freeRecursive();
+
+  return result as SafePageNode;
 };
 
 /**

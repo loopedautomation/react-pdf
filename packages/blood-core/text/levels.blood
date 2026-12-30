@@ -1,0 +1,472 @@
+// The Unicode Bidirectional Algorithm: a port of bidi-js.
+// Copyright (c) 2021 Jason Johnston. MIT licensed; see NOTICE.md.
+namespace textcore
+
+// Character types, one bit each. Keep these in step with src/text.ts.
+const L: u32 = 1
+const R: u32 = 2
+const AL: u32 = 4
+const EN: u32 = 8
+const AN: u32 = 16
+const ES: u32 = 32
+const ET: u32 = 64
+const CS: u32 = 128
+const NSM: u32 = 256
+const BN: u32 = 512
+const B: u32 = 1024
+const S: u32 = 2048
+const WS: u32 = 4096
+const ON: u32 = 8192
+const LRE: u32 = 16384
+const RLE: u32 = 32768
+const LRO: u32 = 65536
+const RLO: u32 = 131072
+const PDF: u32 = 262144
+const LRI: u32 = 524288
+const RLI: u32 = 1048576
+const FSI: u32 = 2097152
+const PDI: u32 = 4194304
+
+const ISOLATES: u32 = 3670016 // LRI, RLI, FSI
+const STRONG: u32 = 7 // L, R, AL
+const NEUTRAL: u32 = 7879680 // B, S, WS, ON, FSI, LRI, RLI, PDI
+const IGNORED: u32 = 508416 // BN, RLE, LRE, RLO, LRO, PDF
+const TRAILING: u32 = 8379904 // S, WS, B, the isolates, PDI and the ignored
+const NUMBER_OR_R: u32 = 26 // R, EN, AN
+
+const DEEPEST: u32 = 125
+
+/// Where each list starts in the scratch room, and how long the growing ones are.
+struct Room {
+    n: u64
+    /// The other end of an isolate, plus one.
+    pairs: u64
+    /// Level runs: start, end, level, and whether it starts with a PDI (1) or ends with an isolate (2).
+    runs: u64
+    run_count: u64
+    /// The characters of every isolating run sequence, one after the other.
+    order: u64
+    ordered: u64
+    /// Sequences: first and last place in `order`, type before and type after.
+    sequences: u64
+    sequence_count: u64
+    /// The place where the bracket opened at a place closes, plus one.
+    closers: u64
+    openers: u64
+    /// Embeddings: level, override, whether it is an isolate, and what opened it plus one.
+    stack: u64
+}
+
+priv fn is(t: u32, types: u32) -> bool { t & types != 0 }
+
+priv fn direction_of(t: u32) -> u32 { if is(t, NUMBER_OR_R) { R } else { L } }
+
+/// The level of text from `start` that says nothing about its direction.
+priv fn automatic(t: [u32], start: u64, isolate: bool) -> u32 {
+    let i: u64 = start
+    while i < t.len() {
+        if is(t[i], R | AL) { return 1 }
+        if is(t[i], B | L) || isolate && t[i] == PDI { return 0 }
+        if is(t[i], ISOLATES) {
+            let depth: u32 = 1
+            i += 1
+            while i < t.len() && depth > 0 {
+                if is(t[i], B) {
+                    i = t.len()
+                    break
+                }
+                if is(t[i], PDI) { depth -= 1 } else if is(t[i], ISOLATES) { depth += 1 }
+                if depth > 0 { i += 1 }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Rules X1 to X8: levels from explicit embeddings, overrides and isolates.
+priv fn explicit(mut t: [u32], mut levels: [u32], mut s: [u32], room: Room, first: u64, last: u64, base: u32) {
+    let top: u64 = room.stack
+    s[top] = base
+    s[top + 1] = 0
+    s[top + 2] = 0
+    s[top + 3] = 0
+    let lost_isolates: u32 = 0
+    let lost_embeddings: u32 = 0
+    let isolates: u32 = 0
+    for i in first..last + 1 {
+        let kind: u32 = t[i]
+        let level: u32 = s[top]
+        let forced: u32 = s[top + 1]
+        if is(kind, RLE | LRE | RLO | LRO | ISOLATES) {
+            levels[i] = level
+            let isolate: bool = is(kind, ISOLATES)
+            if is(kind, FSI) { kind = if automatic(t, i + 1, true) == 1 { RLI } else { LRI } }
+            if isolate && forced != 0 { t[i] = forced }
+            let next: u32 = if is(kind, RLE | RLO | RLI) { level + 1 + (level & 1) } else { level + 2 - (level & 1) }
+            if next <= DEEPEST && lost_isolates == 0 && lost_embeddings == 0 {
+                if isolate { isolates += 1 }
+                top += 4
+                s[top] = next
+                s[top + 1] = if is(kind, RLO) { R } else if is(kind, LRO) { L } else { 0 }
+                s[top + 2] = if isolate { 1 } else { 0 }
+                s[top + 3] = if isolate { (i + 1).to_u32() } else { 0 }
+            } else if isolate {
+                lost_isolates += 1
+            } else if lost_isolates == 0 {
+                lost_embeddings += 1
+            }
+        } else if is(kind, PDI) {
+            if lost_isolates > 0 {
+                lost_isolates -= 1
+            } else if isolates > 0 {
+                lost_embeddings = 0
+                while s[top + 2] == 0 { top -= 4 }
+                let opener: u32 = s[top + 3]
+                s[room.pairs + opener.to_u64() - 1] = (i + 1).to_u32()
+                s[room.pairs + i] = opener
+                top -= 4
+                isolates -= 1
+            }
+            levels[i] = s[top]
+            if s[top + 1] != 0 { t[i] = s[top + 1] }
+        } else if is(kind, PDF) {
+            if lost_isolates == 0 {
+                if lost_embeddings > 0 {
+                    lost_embeddings -= 1
+                } else if s[top + 2] == 0 && top > room.stack {
+                    top -= 4
+                }
+            }
+            levels[i] = s[top]
+        } else if is(kind, B) {
+            levels[i] = base
+        } else {
+            levels[i] = level
+            if forced != 0 && kind != BN { t[i] = forced }
+        }
+    }
+}
+
+/// Rule X10: the isolating run sequences of a paragraph.
+priv fn sequence(t: [u32], levels: [u32], mut s: [u32], mut room: Room, first: u64, last: u64, base: u32) {
+    room.run_count = 0
+    room.sequence_count = 0
+    room.ordered = 0
+    for i in first..last + 1 {
+        if is(t[i], IGNORED) { continue }
+        let ends: u32 = if is(t[i], ISOLATES) { 2 } else { 0 }
+        let at: u64 = room.runs + room.run_count * 4
+        if room.run_count > 0 && s[at - 2] == levels[i] {
+            s[at - 3] = i.to_u32()
+            s[at - 1] = (s[at - 1] & 1) | ends
+        } else {
+            s[at] = i.to_u32()
+            s[at + 1] = i.to_u32()
+            s[at + 2] = levels[i]
+            s[at + 3] = ends | (if t[i] == PDI { 1 } else { 0 })
+            room.run_count += 1
+        }
+    }
+
+    for r in 0..room.run_count {
+        let run: u64 = room.runs + r * 4
+        if s[run + 3] & 1 != 0 && s[room.pairs + s[run].to_u64()] != 0 { continue }
+        let begin: u64 = room.ordered
+        let current: u64 = run
+        while true {
+            for i in s[current].to_u64()..s[current + 1].to_u64() + 1 {
+                s[room.order + room.ordered] = i.to_u32()
+                room.ordered += 1
+            }
+            if s[current + 3] & 2 == 0 { break }
+            let partner: u32 = s[room.pairs + s[current + 1].to_u64()]
+            if partner == 0 { break }
+            let next: u64 = current + 4
+            let end: u64 = room.runs + room.run_count * 4
+            while next < end && s[next] + 1 != partner { next += 4 }
+            if next >= end { break }
+            current = next
+        }
+
+        let start: u64 = s[room.order + begin].to_u64()
+        let stop: u64 = s[room.order + room.ordered - 1].to_u64()
+        let before: u32 = base
+        let i: u64 = start
+        while i > 0 {
+            i -= 1
+            if !is(t[i], IGNORED) {
+                before = levels[i]
+                break
+            }
+        }
+        let after: u32 = base
+        if !is(t[stop], ISOLATES) {
+            i = stop + 1
+            while i <= last {
+                if !is(t[i], IGNORED) {
+                    after = levels[i]
+                    break
+                }
+                i += 1
+            }
+        }
+        if levels[start] > before { before = levels[start] }
+        if levels[stop] > after { after = levels[stop] }
+        let at: u64 = room.sequences + room.sequence_count * 4
+        s[at] = (room.order + begin).to_u32()
+        s[at + 1] = (room.order + room.ordered).to_u32()
+        s[at + 2] = if before & 1 != 0 { R } else { L }
+        s[at + 3] = if after & 1 != 0 { R } else { L }
+        room.sequence_count += 1
+    }
+}
+
+/// Rules W1 to W7, on the sequence at places `from` up to `to` in the scratch room.
+priv fn weak(mut t: [u32], s: [u32], from: u64, to: u64, sos: u32) {
+    // W1 to W3. `solid` is the type before, skipping what is ignored.
+    let solid: u32 = sos
+    for k in from..to {
+        let i: u64 = s[k].to_u64()
+        if is(t[i], NSM) { t[i] = if is(solid, ISOLATES | PDI) { ON } else { solid } }
+        if !is(t[i], IGNORED) { solid = t[i] }
+    }
+    let strong: u32 = sos
+    for k in from..to {
+        let i: u64 = s[k].to_u64()
+        if is(t[i], EN) && strong == AL { t[i] = AN } else if is(t[i], STRONG) { strong = t[i] }
+    }
+    for k in from..to {
+        let i: u64 = s[k].to_u64()
+        if is(t[i], AL) { t[i] = R }
+    }
+
+    // W4
+    for k in from + 1..to {
+        if k + 1 >= to { break }
+        let i: u64 = s[k].to_u64()
+        if is(t[i], ES | CS) {
+            let before: u32 = 0
+            let j: u64 = k
+            while j > from {
+                j -= 1
+                before = t[s[j].to_u64()]
+                if !is(before, IGNORED) { break }
+            }
+            let after: u32 = 0
+            j = k + 1
+            while j < to {
+                after = t[s[j].to_u64()]
+                if !is(after, IGNORED) { break }
+                j += 1
+            }
+            if before == after && (if t[i] == ES { before == EN } else { is(before, EN | AN) }) { t[i] = before }
+        }
+    }
+
+    // W5
+    let k: u64 = from
+    while k < to {
+        if is(t[s[k].to_u64()], EN) {
+            let j: u64 = k
+            while j > from && is(t[s[j - 1].to_u64()], ET | IGNORED) {
+                j -= 1
+                t[s[j].to_u64()] = EN
+            }
+            k += 1
+            while k < to && is(t[s[k].to_u64()], ET | IGNORED | EN) {
+                t[s[k].to_u64()] = EN
+                k += 1
+            }
+        }
+        k += 1
+    }
+
+    // W6
+    for m in from..to {
+        if is(t[s[m].to_u64()], ET | ES | CS) {
+            t[s[m].to_u64()] = ON
+            let j: u64 = m
+            while j > from && is(t[s[j - 1].to_u64()], IGNORED) {
+                j -= 1
+                t[s[j].to_u64()] = ON
+            }
+            j = m + 1
+            while j < to && is(t[s[j].to_u64()], IGNORED) {
+                t[s[j].to_u64()] = ON
+                j += 1
+            }
+        }
+    }
+
+    // W7
+    strong = sos
+    for m in from..to {
+        let i: u64 = s[m].to_u64()
+        if is(t[i], EN) {
+            if strong == L { t[i] = L }
+        } else if is(t[i], STRONG) { strong = t[i] }
+    }
+}
+
+/// After a bracket at place `k` changed against the grain, the mark on it follows.
+priv fn follow_bracket(mut t: [u32], original: [u32], s: [u32], k: u64, to: u64, strong: u32) {
+    let j: u64 = k + 1
+    while j < to {
+        let i: u64 = s[j].to_u64()
+        if !is(t[i], IGNORED) {
+            if is(original[i], NSM) { t[i] = strong }
+            return
+        }
+        j += 1
+    }
+}
+
+/// Rule N0. A bracket is its pair's number times two, plus one when it opens.
+priv fn brackets(
+    mut t: [u32], original: [u32], pairs: [u32], mut s: [u32], room: Room, from: u64, to: u64, sos: u32, along: u32,
+) {
+    let depth: u64 = 0
+    for k in from..to { s[room.closers + k - from] = 0 }
+    for k in from..to {
+        let i: u64 = s[k].to_u64()
+        if pairs[i] == 0 || !is(t[i], NEUTRAL) { continue }
+        if pairs[i] & 1 != 0 {
+            if depth == 63 { break }
+            s[room.openers + depth] = k.to_u32()
+            depth += 1
+        } else {
+            let d: u64 = depth
+            while d > 0 {
+                d -= 1
+                let opener: u64 = s[room.openers + d].to_u64()
+                if pairs[s[opener].to_u64()] == pairs[i] + 1 {
+                    s[room.closers + opener - from] = (k + 1).to_u32()
+                    depth = d
+                    break
+                }
+            }
+        }
+    }
+
+    for k in from..to {
+        if s[room.closers + k - from] == 0 { continue }
+        let close: u64 = s[room.closers + k - from].to_u64() - 1
+        let found: bool = false
+        let strong: u32 = 0
+        for j in k + 1..close {
+            let kind: u32 = t[s[j].to_u64()]
+            if is(kind, NUMBER_OR_R | L) {
+                found = true
+                if direction_of(kind) == along {
+                    strong = along
+                    break
+                }
+            }
+        }
+        if !found { continue }
+        if strong == 0 {
+            strong = sos
+            let j: u64 = k
+            while j > from {
+                j -= 1
+                let kind: u32 = t[s[j].to_u64()]
+                if is(kind, NUMBER_OR_R | L) {
+                    strong = direction_of(kind)
+                    break
+                }
+            }
+        }
+        t[s[k].to_u64()] = strong
+        t[s[close].to_u64()] = strong
+        if strong != along {
+            follow_bracket(mut t, original, s, k, to, strong)
+            follow_bracket(mut t, original, s, close, to, strong)
+        }
+    }
+}
+
+/// Rules N1 and N2.
+priv fn neutral(mut t: [u32], s: [u32], from: u64, to: u64, sos: u32, eos: u32, along: u32) {
+    let k: u64 = from
+    while k < to {
+        if is(t[s[k].to_u64()], NEUTRAL) {
+            let begin: u64 = k
+            let before: u32 = sos
+            while begin > from {
+                let kind: u32 = t[s[begin - 1].to_u64()]
+                if !is(kind, IGNORED) {
+                    before = direction_of(kind)
+                    break
+                }
+                begin -= 1
+            }
+            let end: u64 = k + 1
+            let after: u32 = eos
+            while end < to {
+                let kind: u32 = t[s[end].to_u64()]
+                if !is(kind, NEUTRAL | IGNORED) {
+                    after = direction_of(kind)
+                    break
+                }
+                end += 1
+            }
+            for j in begin..end { t[s[j].to_u64()] = if before == after { before } else { along } }
+            k = end
+        } else { k += 1 }
+    }
+}
+
+/// Rules I1, I2 and L1.
+priv fn implicit(t: [u32], original: [u32], mut levels: [u32], first: u64, last: u64, base: u32) {
+    for i in first..last + 1 {
+        if levels[i] & 1 != 0 {
+            if is(t[i], L | EN | AN) { levels[i] += 1 }
+        } else if is(t[i], R) {
+            levels[i] += 1
+        } else if is(t[i], AN | EN) { levels[i] += 2 }
+        if is(t[i], IGNORED) { levels[i] = if i == 0 { base } else { levels[i - 1] } }
+        if i == last || is(original[i], S | B) {
+            let j: u64 = i + 1
+            while j > 0 && is(original[j - 1], TRAILING) {
+                j -= 1
+                levels[j] = base
+            }
+        }
+    }
+}
+
+/// Finds the embedding level of every character. `t` and `original` both hold the characters'
+/// types, `pairs` their brackets, and `s` is room for 12 numbers per character plus 700.
+/// `direction` is 1 for left to right, 2 for right to left and 0 to find out.
+@export("text_levels")
+pub fn text_levels(
+    mut t: [u32], original: [u32], pairs: [u32], mut levels: [u32], mut s: [u32], direction: u32,
+) {
+    let n: u64 = t.len()
+    let room: Room = Room {
+        n, pairs: 0, runs: n, run_count: 0, order: n * 5, ordered: 0, sequences: n * 6, sequence_count: 0,
+        closers: n * 10, openers: n * 11, stack: n * 11 + 64,
+    }
+    for i in 0..n { s[i] = 0 }
+    let first: u64 = 0
+    while first < n {
+        let last: u64 = first
+        while last + 1 < n && !is(original[last], B) { last += 1 }
+        let base: u32 = if direction == 2 { 1 } else if direction == 1 { 0 } else { automatic(t, first, false) }
+        explicit(mut t, mut levels, mut s, room, first, last, base)
+        sequence(t, levels, mut s, mut room, first, last, base)
+        for q in 0..room.sequence_count {
+            let at: u64 = room.sequences + q * 4
+            let from: u64 = s[at].to_u64()
+            let to: u64 = s[at + 1].to_u64()
+            let sos: u32 = s[at + 2]
+            let along: u32 = if levels[s[from].to_u64()] & 1 != 0 { R } else { L }
+            weak(mut t, s, from, to, sos)
+            brackets(mut t, original, pairs, mut s, room, from, to, sos, along)
+            neutral(mut t, s, from, to, sos, s[at + 3], along)
+        }
+        implicit(t, original, mut levels, first, last, base)
+        first = last + 1
+    }
+}

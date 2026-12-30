@@ -1,7 +1,22 @@
+import { getText } from '@react-pdf/blood-core';
 import bidiFactory from 'bidi-js';
 import { AttributedString, Run } from '../../types';
 
 const bidi = bidiFactory();
+
+// Scripts written from left to right, up to the first ones that are not
+const LEFT_TO_RIGHT = /^[\0-\u058f]*$/;
+
+/**
+ * Get the embedding level of each character
+ *
+ * @param string
+ * @param direction - Paragraph direction
+ * @returns Levels
+ */
+const getLevels = (string: string, direction?: 'rtl' | 'ltr') =>
+  getText()?.levels(string, direction, bidi) ??
+  bidi.getEmbeddingLevels(string, direction).levels;
 
 const bidiEngine = () => {
   /**
@@ -12,7 +27,12 @@ const bidiEngine = () => {
     const { string } = attributedString;
     const direction = attributedString.runs[0]?.attributes.direction;
 
-    const { levels } = bidi.getEmbeddingLevels(string, direction);
+    if (string && direction !== 'rtl' && LEFT_TO_RIGHT.test(string)) {
+      const attributes = { bidiLevel: 0 };
+      return { string, runs: [{ start: 0, end: string.length, attributes }] };
+    }
+
+    const levels = getLevels(string, direction);
 
     let lastLevel = null;
     let lastIndex = 0;

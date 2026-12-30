@@ -50,6 +50,8 @@ const parseHsl = (value: string) => {
 const transformColor = (value: string): string => {
   const trimmed = value?.trim();
 
+  if (trimmed?.[0] === '#') return trimmed;
+
   if (isRgb(trimmed)) return parseRgb(trimmed);
   if (isHsl(trimmed)) return parseHsl(trimmed);
 

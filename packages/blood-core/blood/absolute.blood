@@ -1,0 +1,230 @@
+// Flexbox layout engine: a port of Yoga v3.2.1 (AbsoluteLayout.cpp, PixelGrid.cpp).
+// Copyright (c) Meta Platforms, Inc. and affiliates. MIT licensed; see NOTICE.md.
+namespace flexcore
+
+/// Where a child without insets sits: start, end or centre of its parent.
+@derive(Copy, Eq)
+enum Place { Start, End, Middle }
+
+@overflow(wrap)
+priv fn place_static(mut f: [f32], u: [u32], c: Run, parent: u64, ch: u64, direction: u32, axis: u32, width: f32, how: Place) {
+    let start: u64 = flex_start(axis)
+    let end: u64 = flex_end(axis)
+    let padded: bool = c.errata & ERRATA_ABSOLUTE_EXCLUDES_PADDING == 0
+    let pad_start: f32 = if padded { f[parent + OUT_PADDING + start] } else { 0.0 }
+    let pad_end: f32 = if padded { f[parent + OUT_PADDING + end] } else { 0.0 }
+    let border_start: f32 = f[parent + OUT_BORDER + start]
+    let border_end: f32 = f[parent + OUT_BORDER + end]
+    f[ch + OUT_POSITION + start] = match how {
+        .Start => margin_at(f, u, ch, start, direction, width) + border_start + pad_start,
+        .End => opposite(f, border_end + margin_at(f, u, ch, end, direction, width) + pad_end, axis, parent, ch),
+        .Middle => {
+            let content: f32 = f[parent + MEASURED + dim_of(axis)] - border_start - border_end - pad_start - pad_end
+            let outer: f32 = outer_size(f, u, ch, axis, width)
+            (content - outer) / 2.0 + border_start + margin_at(f, u, ch, start, direction, width) + pad_start
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn justify_place(u: [u32], parent: u64) -> Place {
+    let j: u32 = u[parent + JUSTIFY]
+    if j == JUSTIFY_START || j == JUSTIFY_BETWEEN { .Start } else if j == JUSTIFY_END { .End } else { .Middle }
+}
+
+@overflow(wrap)
+priv fn align_place(u: [u32], parent: u64, ch: u64) -> Place {
+    let a: u32 = align_of(u, parent, ch)
+    if a == ALIGN_CENTER { return .Middle }
+    let flipped: bool = u[parent + WRAP] == WRAP_REVERSE
+    if (a == ALIGN_END) != flipped { .End } else { .Start }
+}
+
+@overflow(wrap)
+priv fn place_absolute(
+    mut f: [f32], u: [u32], c: Run, container: u64, parent: u64, ch: u64,
+    direction: u32, axis: u32, is_main: bool, block_w: f32, block_h: f32,
+) {
+    let size: f32 = if is_row(axis) { block_w } else { block_h }
+    let start: u64 = inline_start(axis, direction)
+    let end: u64 = inline_end(axis, direction)
+    let at: f32 = 0.0
+    if has_inset(u, ch, start, direction) {
+        at = position_at(f, u, ch, start, direction, size)
+            + border_at(f, u, container, start, direction)
+            + margin_at(f, u, ch, start, direction, size)
+    } else if has_inset(u, ch, end, direction) {
+        at = f[container + MEASURED + dim_of(axis)] - f[ch + MEASURED + dim_of(axis)]
+            - border_at(f, u, container, end, direction)
+            - margin_at(f, u, ch, end, direction, size)
+            - position_at(f, u, ch, end, direction, size)
+    } else {
+        let how: Place = if is_main { justify_place(u, parent) } else { align_place(u, parent, ch) }
+        place_static(mut f, u, c, parent, ch, direction, axis, block_w, how)
+        return
+    }
+    f[ch + OUT_POSITION + flex_start(axis)] = if start != flex_start(axis) { opposite(f, at, axis, container, ch) } else { at }
+}
+
+/// The size an absolute child gets from its style or its insets, or undefined.
+@overflow(wrap)
+priv fn absolute_size(f: [f32], u: [u32], container: u64, ch: u64, direction: u32, axis: u32, block: f32, block_w: f32) -> f32 {
+    let dim: u64 = dim_of(axis)
+    if definite(f, u, ch, dim, block) {
+        return used_size(f, u, ch, dim, direction, block, block_w) + margin_for_axis(f, u, ch, axis, block_w)
+    }
+    let start: u64 = flex_start(axis)
+    let end: u64 = flex_end(axis)
+    if !has_inset(u, ch, start, direction) || !has_inset(u, ch, end, direction) { return NAN }
+    let size: f32 = f[container + MEASURED + dim]
+        - (border_at(f, u, container, start, direction) + border_at(f, u, container, end, direction))
+        - (position_at(f, u, ch, start, direction, block) + position_at(f, u, ch, end, direction, block))
+    bound(f, u, ch, axis, direction, size, block, block_w)
+}
+
+@overflow(wrap)
+priv fn lay_out_absolute(
+    mut f: [f32], mut u: [u32], c: Run, container: u64, parent: u64, ch: u64,
+    block_w: f32, block_h: f32, width_mode: u32, direction: u32, depth: u32,
+) needs { Host } {
+    let main: u32 = resolve_axis(u[parent + FLEX_DIRECTION], direction)
+    let cross: u32 = cross_axis(main, direction)
+    let margin_row: f32 = margin_for_axis(f, u, ch, ROW, block_w)
+    let margin_col: f32 = margin_for_axis(f, u, ch, COLUMN, block_w)
+    let w: f32 = absolute_size(f, u, container, ch, direction, ROW, block_w, block_w)
+    let h: f32 = absolute_size(f, u, container, ch, direction, COLUMN, block_h, block_w)
+    let ratio: f32 = f[ch + ASPECT]
+    if defined(ratio) {
+        if undefined(w) && defined(h) {
+            w = margin_row + (h - margin_col) * ratio
+        } else if undefined(h) && defined(w) {
+            h = margin_col + (w - margin_row) / ratio
+        }
+    }
+    if undefined(w) || undefined(h) {
+        let wm: u32 = if undefined(w) { MAX_CONTENT } else { STRETCH_FIT }
+        let hm: u32 = if undefined(h) { MAX_CONTENT } else { STRETCH_FIT }
+        if !is_row(main) && undefined(w) && width_mode != MAX_CONTENT && block_w > 0.0 {
+            w = block_w
+            wm = FIT_CONTENT
+        }
+        visit(mut f, mut u, c, ch, w, h, direction, wm, hm, block_w, block_h, false, depth)
+        w = f[ch + MEASURED + WIDTH] + margin_row
+        h = f[ch + MEASURED + HEIGHT] + margin_col
+    }
+    visit(mut f, mut u, c, ch, w, h, direction, STRETCH_FIT, STRETCH_FIT, block_w, block_h, true, depth)
+    place_absolute(mut f, u, c, container, parent, ch, direction, main, true, block_w, block_h)
+    place_absolute(mut f, u, c, container, parent, ch, direction, cross, false, block_w, block_h)
+}
+
+@overflow(wrap)
+priv fn any_inset(u: [u32], n: u64, a: u64, b: u64, both: u64) -> bool {
+    let p: u64 = n + POSITION
+    u[p + a] != 0 || u[p + b] != 0 || u[p + 8] != 0 || u[p + both] != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn any_horizontal(u: [u32], n: u64) -> bool {
+    any_inset(u, n, LEFT, RIGHT, 6) || u[n + POSITION + 4] != 0 || u[n + POSITION + 5] != 0
+}
+
+@inline
+priv fn any_vertical(u: [u32], n: u64) -> bool { any_inset(u, n, TOP, BOTTOM, 7) }
+
+/// Lays out the absolute descendants whose containing block is `container`.
+@overflow(wrap)
+priv fn place_absolutes(
+    mut f: [f32], mut u: [u32], c: Run, container: u64, n: u64, width_mode: u32, direction: u32, depth: u32,
+    left: f32, top: f32, inner_w: f32, inner_h: f32,
+) -> bool needs { Host } {
+    let changed: bool = false
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        if u[ch + DISPLAY] == HIDDEN_DISPLAY {
+        } else if u[ch + POSITION_TYPE] == ABSOLUTE {
+            let inner: bool = c.errata & ERRATA_ABSOLUTE_PERCENT_INNER != 0
+            let block_w: f32 = if inner { inner_w } else { f[container + MEASURED + WIDTH] - border_for_axis(f, u, container, ROW) }
+            let block_h: f32 = if inner { inner_h } else { f[container + MEASURED + HEIGHT] - border_for_axis(f, u, container, COLUMN) }
+            lay_out_absolute(mut f, mut u, c, container, n, ch, block_w, block_h, width_mode, direction, depth)
+            if u[ch + NEW_LAYOUT] != 0 { changed = true }
+            let main: u32 = resolve_axis(u[n + FLEX_DIRECTION], direction)
+            let cross: u32 = cross_axis(main, direction)
+            let by_x: bool = any_horizontal(u, ch)
+            let by_y: bool = any_vertical(u, ch)
+            if reversed(main) {
+                set_trailing(mut f, if (if is_row(main) { by_x } else { by_y }) { container } else { n }, ch, main)
+            }
+            if reversed(cross) {
+                set_trailing(mut f, if (if is_row(cross) { by_x } else { by_y }) { container } else { n }, ch, cross)
+            }
+            if by_x { f[ch + OUT_POSITION + LEFT] = f[ch + OUT_POSITION + LEFT] - left }
+            if by_y { f[ch + OUT_POSITION + TOP] = f[ch + OUT_POSITION + TOP] - top }
+        } else if u[ch + POSITION_TYPE] == STATIC && u[ch + FLAGS] & FLAG_CONTAINING_BLOCK == 0 {
+            let inner: bool = place_absolutes(
+                mut f, mut u, c, container, ch, width_mode, direction_of(u, ch, direction), depth + 1,
+                left + f[ch + OUT_POSITION + LEFT], top + f[ch + OUT_POSITION + TOP], inner_w, inner_h,
+            )
+            changed = inner || changed
+            if changed { u[ch + NEW_LAYOUT] = 1 }
+        }
+        ch = next_of(u, ch)
+    }
+    changed
+}
+
+@inline
+priv fn close64(a: f64, b: f64) -> bool {
+    if a == a && b == b {
+        let d: f64 = a - b
+        let m: f64 = if d < 0.0 { -d } else { d }
+        m < 0.0001
+    } else { a != a && b != b }
+}
+
+@inline
+priv fn fraction(x: f64) -> f64 { x - x.trunc() }
+
+/// Rounds a value to the nearest device pixel.
+priv fn snap(v: f64, scale: f64, ceil: bool, floor: bool) -> f32 {
+    let scaled: f64 = v * scale
+    let part: f64 = fraction(scaled)
+    if part < 0.0 { part += 1.0 }
+    if close64(part, 0.0) {
+        scaled = scaled - part
+    } else if close64(part, 1.0) {
+        scaled = scaled - part + 1.0
+    } else if ceil {
+        scaled = scaled - part + 1.0
+    } else if floor {
+        scaled = scaled - part
+    } else {
+        let up: f64 = if part > 0.5 || close64(part, 0.5) { 1.0 } else { 0.0 }
+        scaled = scaled - part + up
+    }
+    if scaled != scaled || scale != scale { NAN } else { (scaled / scale).to_f32() }
+}
+
+priv fn whole(x: f64) -> bool { close64(fraction(x), 0.0) || close64(fraction(x), 1.0) }
+
+@overflow(wrap)
+priv fn round_tree(mut f: [f32], u: [u32], n: u64, scale: f64, abs_left: f64, abs_top: f64) {
+    let left: f64 = f[n + OUT_POSITION + LEFT].to_f64()
+    let top: f64 = f[n + OUT_POSITION + TOP].to_f64()
+    let w: f64 = f[n + OUT_DIM + WIDTH].to_f64()
+    let h: f64 = f[n + OUT_DIM + HEIGHT].to_f64()
+    let x: f64 = abs_left + left
+    let y: f64 = abs_top + top
+    let text: bool = u[n + FLAGS] & FLAG_MEASURE != 0
+    f[n + OUT_POSITION + LEFT] = snap(left, scale, false, text)
+    f[n + OUT_POSITION + TOP] = snap(top, scale, false, text)
+    let part_w: bool = !whole(w * scale)
+    let part_h: bool = !whole(h * scale)
+    f[n + OUT_DIM + WIDTH] = snap(x + w, scale, text && part_w, text && !part_w) - snap(x, scale, false, text)
+    f[n + OUT_DIM + HEIGHT] = snap(y + h, scale, text && part_h, text && !part_h) - snap(y, scale, false, text)
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        round_tree(mut f, u, ch, scale, x, y)
+        ch = next_of(u, ch)
+    }
+}

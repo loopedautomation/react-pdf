@@ -1,4 +1,4 @@
-import * as Yoga from 'yoga-layout/load';
+import * as Yoga from '@react-pdf/blood-core';
 import { upperFirst } from '@react-pdf/fns';
 import { SafeNode } from '../types';
 
@@ -21,17 +21,17 @@ const ALIGN = {
  * @param node - Node
  * @returns Node
  */
-const setAlign = (attr: string) => (value: any) => (node: SafeNode) => {
-  const { yogaNode } = node;
+const setAlign = (attr: string) => {
+  const method = `setAlign${upperFirst(attr)}`;
   const defaultValue = attr === 'items' ? Yoga.Align.Stretch : Yoga.Align.Auto;
 
-  if (yogaNode) {
-    const align = ALIGN[value] || defaultValue;
+  return (value: any) => (node: SafeNode) => {
+    const { yogaNode } = node;
 
-    yogaNode[`setAlign${upperFirst(attr)}`](align);
-  }
+    if (yogaNode) yogaNode[method](ALIGN[value] || defaultValue);
 
-  return node;
+    return node;
+  };
 };
 
 export default setAlign;

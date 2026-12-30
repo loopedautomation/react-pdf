@@ -1,3 +1,4 @@
+import { getText } from '@react-pdf/blood-core';
 import { SafePathNode } from '@react-pdf/layout';
 import absPath from 'abs-svg-path';
 import parsePath from 'parse-svg-path';
@@ -67,6 +68,14 @@ const renderPath = (ctx: Context, node: SafePathNode) => {
   const d = node.props?.d;
 
   if (!d) return;
+
+  // Only pdfkit's own context takes PDF operators
+  const operators = '_ctm' in ctx ? getText()?.path(d) : null;
+
+  if (typeof operators === 'string') {
+    if (operators) ctx.addContent(operators);
+    return;
+  }
 
   ctx.path(/[Tt]/.test(d) ? expandSmoothQuadratics(d) : d);
 };

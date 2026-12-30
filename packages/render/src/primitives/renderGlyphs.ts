@@ -1,8 +1,9 @@
 /* eslint-disable no-return-assign */
 
+import { getText } from '@react-pdf/blood-core';
 import { Glyph, Position } from '@react-pdf/textkit';
 import { Context } from '../types';
-import encodeGlyphs from '../operations/encodeGlyphs';
+import { getGlyphCodes } from '../operations/encodeGlyphs';
 
 const number = (n: number) => {
   if (n > -1e21 && n < 1e21) {
@@ -10,6 +11,35 @@ const number = (n: number) => {
   }
 
   throw new Error(`unsupported number: ${n}`);
+};
+
+const beginText = (ctx: Context, x: number, y: number) => {
+  ctx.save();
+
+  // flip coordinate system
+  ctx.transform(1, 0, 0, -1, 0, ctx.page.height);
+
+  // add current font to page if necessary
+  if (ctx.page.fonts[ctx._font.id] == null) {
+    ctx.page.fonts[ctx._font.id] = ctx._font.ref();
+  }
+
+  // begin the text object
+  ctx.addContent('BT');
+
+  // text position
+  ctx.addContent(`1 0 0 1 ${number(x)} ${number(y)} Tm`);
+
+  // font and font size
+  ctx.addContent(`/${ctx._font.id} ${number(ctx._fontSize)} Tf`);
+};
+
+const endText = (ctx: Context) => {
+  // end the text object
+  ctx.addContent('ET');
+
+  // restore flipped coordinate system
+  return ctx.restore();
 };
 
 const _renderGlyphs = (
@@ -26,25 +56,9 @@ const _renderGlyphs = (
   let last = 0;
   let hadOffset = false;
 
-  ctx.save();
-
-  // flip coordinate system
-  ctx.transform(1, 0, 0, -1, 0, ctx.page.height);
   y = ctx.page.height - y;
 
-  // add current font to page if necessary
-  if (ctx.page.fonts[ctx._font.id] == null) {
-    ctx.page.fonts[ctx._font.id] = ctx._font.ref();
-  }
-
-  // begin the text object
-  ctx.addContent('BT');
-
-  // text position
-  ctx.addContent(`1 0 0 1 ${number(x)} ${number(y)} Tm`);
-
-  // font and font size
-  ctx.addContent(`/${ctx._font.id} ${number(ctx._fontSize)} Tf`);
+  beginText(ctx, x, y);
 
   // Adds a segment of text to the TJ command buffer
   const addSegment = (cur: number) => {
@@ -104,11 +118,7 @@ const _renderGlyphs = (
   // Flush any remaining commands
   flush(i);
 
-  // end the text object
-  ctx.addContent('ET');
-
-  // restore flipped coordinate system
-  return ctx.restore();
+  return endText(ctx);
 };
 
 const renderGlyphs = (
@@ -125,7 +135,29 @@ const renderGlyphs = (
   const advanceWidthScale = 1000 / unitsPerEm;
 
   // Glyph encoding and positioning
-  const encodedGlyphs = encodeGlyphs(ctx._font, glyphs);
+  const { codes, digits } = getGlyphCodes(ctx._font, glyphs);
+
+  const { height } = ctx.page;
+  const shown = getText()?.show(
+    codes,
+    digits,
+    glyphs,
+    positions,
+    x,
+    height - y,
+    ctx._fontSize,
+    advanceWidthScale,
+  );
+
+  if (shown) {
+    beginText(ctx, x, height - y);
+    ctx.addContent(shown);
+    return endText(ctx);
+  }
+
+  const encodedGlyphs = codes.map((code) =>
+    `0000${code.toString(16)}`.slice(-digits),
+  );
   const encodedPositions = positions.map((pos, i) => ({
     xAdvance: pos.xAdvance * scale,
     yAdvance: pos.yAdvance * scale,

@@ -1,0 +1,8 @@
+Package {
+    name: "flexcore"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["flex_layout", "flex_measure", "flex_measured_height"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

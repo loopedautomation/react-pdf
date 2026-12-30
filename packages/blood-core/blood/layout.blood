@@ -1,0 +1,996 @@
+// Flexbox layout engine: a port of Yoga v3.2.1 (CalculateLayout.cpp, FlexLine.cpp, Cache.cpp).
+// Copyright (c) Meta Platforms, Inc. and affiliates. MIT licensed; see NOTICE.md.
+namespace flexcore
+
+/// Leaf sizes come from JavaScript: text, images, canvases and SVGs.
+pub extern service Host {
+    fn measure(node: u32, w: f32, w_mode: u32, h: f32, h_mode: u32) -> f32 = "flex_measure"
+    fn measured_height() -> f32 = "flex_measured_height"
+}
+
+@derive(Copy)
+struct Sized { mode: u32, size: f32 }
+
+/// One flex line: the children from `start` up to `end`, skipping those out of flow.
+@derive(Copy)
+struct Line {
+    start: u64
+    end: u64
+    last: u64
+    count: u32
+    auto_margins: u32
+    consumed: f32
+    grow: f32
+    shrink: f32
+    free: f32
+    main: f32
+    cross: f32
+}
+
+/// What the steps of one container's layout share.
+@derive(Copy)
+struct Box {
+    main: u32
+    cross: u32
+    direction: u32
+    owner_w: f32
+    main_owner: f32
+    inner_main: f32
+    inner_cross: f32
+    inner_w: f32
+    inner_h: f32
+    main_mode: u32
+    cross_mode: u32
+    overflows: bool
+    perform: bool
+}
+
+priv fn constrain(f: [f32], u: [u32], n: u64, direction: u32, axis: u32, owner: f32, owner_w: f32, s: Sized) -> Sized {
+    let hi: f32 = max_size(f, u, n, dim_of(axis), direction, owner, owner_w) + margin_for_axis(f, u, n, axis, owner_w)
+    if undefined(hi) { return s }
+    if s.mode == MAX_CONTENT { return Sized { mode: FIT_CONTENT, size: hi } }
+    if s.size < hi { s } else { Sized { mode: s.mode, size: hi } }
+}
+
+@overflow(wrap)
+priv fn child_basis(
+    mut f: [f32], mut u: [u32], c: Run, n: u64, ch: u64,
+    width: f32, w_mode: u32, height: f32, h_mode: u32, direction: u32, depth: u32,
+) needs { Host } {
+    let axis: u32 = resolve_axis(u[n + FLEX_DIRECTION], direction)
+    let row: bool = is_row(axis)
+    let main_size: f32 = if row { width } else { height }
+    let basis: f32 = flex_basis(f, u, ch, c, direction, axis, main_size, width)
+    let has_w: bool = definite(f, u, ch, WIDTH, width)
+    let has_h: bool = definite(f, u, ch, HEIGHT, height)
+    if defined(basis) && defined(main_size) {
+        if undefined(f[ch + OUT_BASIS]) || (c.web_basis && u[ch + BASIS_GENERATION] != c.generation) {
+            f[ch + OUT_BASIS] = max_or(basis, inset_for_axis(f, u, ch, axis, direction, width))
+        }
+    } else if row && has_w {
+        f[ch + OUT_BASIS] = max_or(
+            used_size(f, u, ch, WIDTH, direction, width, width),
+            inset_for_axis(f, u, ch, ROW, direction, width),
+        )
+    } else if !row && has_h {
+        f[ch + OUT_BASIS] = max_or(
+            used_size(f, u, ch, HEIGHT, direction, height, width),
+            inset_for_axis(f, u, ch, COLUMN, direction, width),
+        )
+    } else {
+        let w: f32 = NAN
+        let h: f32 = NAN
+        let wm: u32 = MAX_CONTENT
+        let hm: u32 = MAX_CONTENT
+        let margin_row: f32 = margin_for_axis(f, u, ch, ROW, width)
+        let margin_col: f32 = margin_for_axis(f, u, ch, COLUMN, width)
+        if has_w {
+            w = used_size(f, u, ch, WIDTH, direction, width, width) + margin_row
+            wm = STRETCH_FIT
+        }
+        if has_h {
+            h = used_size(f, u, ch, HEIGHT, direction, height, width) + margin_col
+            hm = STRETCH_FIT
+        }
+        let scroll: bool = u[n + OVERFLOW] == SCROLL
+        if (!row || !scroll) && undefined(w) && defined(width) {
+            w = width
+            wm = FIT_CONTENT
+        }
+        if (row || !scroll) && undefined(h) && defined(height) {
+            h = height
+            hm = FIT_CONTENT
+        }
+        let ratio: f32 = f[ch + ASPECT]
+        if defined(ratio) {
+            if !row && wm == STRETCH_FIT {
+                h = margin_col + (w - margin_row) / ratio
+                hm = STRETCH_FIT
+            } else if row && hm == STRETCH_FIT {
+                w = margin_row + (h - margin_col) * ratio
+                wm = STRETCH_FIT
+            }
+        }
+        let stretch: bool = align_of(u, n, ch) == ALIGN_STRETCH
+        if !row && !has_w && defined(width) && w_mode == STRETCH_FIT && stretch && wm != STRETCH_FIT {
+            w = width
+            wm = STRETCH_FIT
+            if defined(ratio) {
+                h = (w - margin_row) / ratio
+                hm = STRETCH_FIT
+            }
+        }
+        if row && !has_h && defined(height) && h_mode == STRETCH_FIT && stretch && hm != STRETCH_FIT {
+            h = height
+            hm = STRETCH_FIT
+            if defined(ratio) {
+                w = (h - margin_col) * ratio
+                wm = STRETCH_FIT
+            }
+        }
+        let sw: Sized = constrain(f, u, ch, direction, ROW, width, width, Sized { mode: wm, size: w })
+        let sh: Sized = constrain(f, u, ch, direction, COLUMN, height, width, Sized { mode: hm, size: h })
+        visit(mut f, mut u, c, ch, sw.size, sh.size, direction, sw.mode, sh.mode, width, height, false, depth)
+        f[ch + OUT_BASIS] = max_or(f[ch + MEASURED + dim_of(axis)], inset_for_axis(f, u, ch, axis, direction, width))
+    }
+    u[ch + BASIS_GENERATION] = c.generation
+}
+
+@inline
+@overflow(wrap)
+priv fn set_measured(
+    mut f: [f32], u: [u32], n: u64, direction: u32, w: f32, h: f32, owner_w: f32, owner_h: f32,
+) {
+    f[n + MEASURED + WIDTH] = bound(f, u, n, ROW, direction, w, owner_w, owner_w)
+    f[n + MEASURED + HEIGHT] = bound(f, u, n, COLUMN, direction, h, owner_h, owner_w)
+}
+
+@inline
+priv fn measure_mode(mode: u32) -> u32 {
+    if mode == STRETCH_FIT { 1 } else if mode == MAX_CONTENT { 0 } else { 2 }
+}
+
+@overflow(wrap)
+priv fn measure_leaf(
+    mut f: [f32], u: [u32], n: u64, direction: u32,
+    avail_w: f32, avail_h: f32, wm: u32, hm: u32, owner_w: f32, owner_h: f32,
+) needs { Host } {
+    let aw: f32 = if wm == MAX_CONTENT { NAN } else { avail_w }
+    let ah: f32 = if hm == MAX_CONTENT { NAN } else { avail_h }
+    if wm == STRETCH_FIT && hm == STRETCH_FIT {
+        set_measured(mut f, u, n, direction, aw, ah, owner_w, owner_h)
+        return
+    }
+    let inset_w: f32 = f[n + OUT_PADDING + LEFT] + f[n + OUT_PADDING + RIGHT] + f[n + OUT_BORDER + LEFT] + f[n + OUT_BORDER + RIGHT]
+    let inset_h: f32 = f[n + OUT_PADDING + TOP] + f[n + OUT_PADDING + BOTTOM] + f[n + OUT_BORDER + TOP] + f[n + OUT_BORDER + BOTTOM]
+    let inner_w: f32 = if undefined(aw) { aw } else { max_or(0.0, aw - inset_w) }
+    let inner_h: f32 = if undefined(ah) { ah } else { max_or(0.0, ah - inset_h) }
+    let got_w: f32 = Host.measure(n.to_u32(), inner_w, measure_mode(wm), inner_h, measure_mode(hm))
+    let got_h: f32 = Host.measured_height()
+    if !(got_w >= 0.0 && got_h >= 0.0) {
+        got_w = max_or(0.0, got_w)
+        got_h = max_or(0.0, got_h)
+    }
+    set_measured(
+        mut f, u, n, direction,
+        if wm == STRETCH_FIT { aw } else { got_w + inset_w },
+        if hm == STRETCH_FIT { ah } else { got_h + inset_h },
+        owner_w, owner_h,
+    )
+}
+
+@overflow(wrap)
+priv fn measure_empty(
+    mut f: [f32], u: [u32], n: u64, direction: u32,
+    avail_w: f32, avail_h: f32, wm: u32, hm: u32, owner_w: f32, owner_h: f32,
+) {
+    let w: f32 = if wm == STRETCH_FIT { avail_w } else {
+        f[n + OUT_PADDING + LEFT] + f[n + OUT_PADDING + RIGHT] + f[n + OUT_BORDER + LEFT] + f[n + OUT_BORDER + RIGHT]
+    }
+    let h: f32 = if hm == STRETCH_FIT { avail_h } else {
+        f[n + OUT_PADDING + TOP] + f[n + OUT_PADDING + BOTTOM] + f[n + OUT_BORDER + TOP] + f[n + OUT_BORDER + BOTTOM]
+    }
+    set_measured(mut f, u, n, direction, w, h, owner_w, owner_h)
+}
+
+@overflow(wrap)
+priv fn measure_fixed(
+    mut f: [f32], u: [u32], n: u64, direction: u32,
+    avail_w: f32, avail_h: f32, wm: u32, hm: u32, owner_w: f32, owner_h: f32,
+) -> bool {
+    let known: bool = (wm == FIT_CONTENT && avail_w <= 0.0)
+        || (hm == FIT_CONTENT && avail_h <= 0.0)
+        || (wm == STRETCH_FIT && hm == STRETCH_FIT)
+    if !known { return false }
+    let w: f32 = if undefined(avail_w) || (wm == FIT_CONTENT && avail_w < 0.0) { 0.0 } else { avail_w }
+    let h: f32 = if undefined(avail_h) || (hm == FIT_CONTENT && avail_h < 0.0) { 0.0 } else { avail_h }
+    set_measured(mut f, u, n, direction, w, h, owner_w, owner_h)
+    true
+}
+
+@overflow(wrap)
+priv fn clear_cache_entry(mut f: [f32], mut u: [u32], n: u64, entry: u64) {
+    for i in 0..4 { f[n + CACHE + entry * 4 + i] = -1.0 }
+    u[n + CACHE_MODE + entry * 2] = MAX_CONTENT
+    u[n + CACHE_MODE + entry * 2 + 1] = MAX_CONTENT
+}
+
+/// Resets a hidden subtree to zero size.
+@overflow(wrap)
+priv fn zero_out(mut f: [f32], mut u: [u32], n: u64) {
+    f[n + OUT_BASIS] = NAN
+    f[n + OUT_DIM + WIDTH] = 0.0
+    f[n + OUT_DIM + HEIGHT] = 0.0
+    f[n + MEASURED + WIDTH] = NAN
+    f[n + MEASURED + HEIGHT] = NAN
+    for i in 0..16 { f[n + OUT_POSITION + i] = 0.0 }
+    u[n + GENERATION] = 0
+    u[n + BASIS_GENERATION] = 0
+    u[n + LAST_OWNER_DIRECTION] = 0
+    u[n + CACHE_COUNT] = 0
+    u[n + OUT_DIRECTION] = 0
+    u[n + HAD_OVERFLOW] = 0
+    u[n + NEW_LAYOUT] = 1
+    clear_cache_entry(mut f, mut u, n, 0)
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        zero_out(mut f, mut u, ch)
+        ch = next_of(u, ch)
+    }
+}
+
+priv fn inner_size(
+    f: [f32], u: [u32], n: u64, direction: u32, dim: u64, avail: f32, inset: f32, owner: f32, owner_w: f32,
+) -> f32 {
+    let inner: f32 = avail - inset
+    if undefined(inner) { return inner }
+    let lo: f32 = min_size(f, u, n, dim, direction, owner, owner_w)
+    let hi: f32 = max_size(f, u, n, dim, direction, owner, owner_w)
+    let min_inner: f32 = if undefined(lo) { 0.0 } else { lo - inset }
+    let max_inner: f32 = if undefined(hi) { std.f32.MAX } else { hi - inset }
+    max_or(min_or(inner, max_inner), min_inner)
+}
+
+@overflow(wrap)
+priv fn relative_offset(f: [f32], u: [u32], n: u64, axis: u32, direction: u32, size: f32) -> f32 {
+    if u[n + POSITION_TYPE] == STATIC { return 0.0 }
+    if has_inset(u, n, inline_start(axis, direction), direction) {
+        return position_at(f, u, n, inline_start(axis, direction), direction, size)
+    }
+    -1.0 * position_at(f, u, n, inline_end(axis, direction), direction, size)
+}
+
+/// Sets the starting offsets from margins and relative insets.
+@overflow(wrap)
+priv fn set_position(mut f: [f32], u: [u32], n: u64, direction: u32, owner_w: f32, owner_h: f32) {
+    let rooted: u32 = if u[n + FLAGS] & FLAG_HAS_OWNER != 0 { direction } else { LTR }
+    let main: u32 = resolve_axis(u[n + FLEX_DIRECTION], rooted)
+    let cross: u32 = cross_axis(main, rooted)
+    let row: bool = is_row(main)
+    let rel_main: f32 = relative_offset(f, u, n, main, rooted, if row { owner_w } else { owner_h })
+    let rel_cross: f32 = relative_offset(f, u, n, cross, rooted, if row { owner_h } else { owner_w })
+    let ms: u64 = inline_start(main, direction)
+    let me: u64 = inline_end(main, direction)
+    let cs: u64 = inline_start(cross, direction)
+    let ce: u64 = inline_end(cross, direction)
+    f[n + OUT_POSITION + ms] = margin_at(f, u, n, ms, direction, owner_w) + rel_main
+    f[n + OUT_POSITION + me] = margin_at(f, u, n, me, direction, owner_w) + rel_main
+    f[n + OUT_POSITION + cs] = margin_at(f, u, n, cs, direction, owner_w) + rel_cross
+    f[n + OUT_POSITION + ce] = margin_at(f, u, n, ce, direction, owner_w) + rel_cross
+}
+
+/// Finds each child's flex basis and returns their total outer size.
+@overflow(wrap)
+priv fn children_basis(
+    mut f: [f32], mut u: [u32], c: Run, n: u64,
+    inner_w: f32, inner_h: f32, wm: u32, hm: u32, direction: u32, axis: u32, perform: bool, depth: u32,
+) -> f32 needs { Host } {
+    let total: f32 = 0.0
+    let single: u64 = 0
+    let main_mode: u32 = if is_row(axis) { wm } else { hm }
+    if main_mode == STRETCH_FIT {
+        let k: u64 = first_of(u, n)
+        while k != 0 {
+            if flexible(f, u, k, c) {
+                if single != 0 || close(grow_of(f, u, k), 0.0) || close(shrink_of(f, u, k, c), 0.0) {
+                    single = 0
+                    break
+                }
+                single = k
+            }
+            k = next_of(u, k)
+        }
+    }
+    let ch: u64 = first_of(u, n)
+    while ch != 0 {
+        process_dimensions(mut f, mut u, ch)
+        if u[ch + DISPLAY] == HIDDEN_DISPLAY {
+            zero_out(mut f, mut u, ch)
+            u[ch + DIRTY] = 0
+        } else {
+            if perform { set_position(mut f, u, ch, direction_of(u, ch, direction), inner_w, inner_h) }
+            if u[ch + POSITION_TYPE] != ABSOLUTE {
+                if ch == single {
+                    u[ch + BASIS_GENERATION] = c.generation
+                    f[ch + OUT_BASIS] = 0.0
+                } else {
+                    child_basis(mut f, mut u, c, n, ch, inner_w, wm, inner_h, hm, direction, depth)
+                }
+                total += f[ch + OUT_BASIS] + margin_for_axis(f, u, ch, axis, inner_w)
+            }
+        }
+        ch = next_of(u, ch)
+    }
+    total
+}
+
+/// Takes children until the line is full.
+@overflow(wrap)
+priv fn collect_line(
+    f: [f32], mut u: [u32], c: Run, n: u64, owner_direction: u32, b: Box, start: u64, index: u32,
+) -> Line {
+    let wraps: bool = u[n + WRAP] != NO_WRAP
+    let gap: f32 = gap_for_axis(f, u, n, b.main, b.inner_main)
+    let consumed: f32 = 0.0
+    let grow: f32 = 0.0
+    let shrink: f32 = 0.0
+    let autos: u32 = 0
+    let count: u32 = 0
+    let last: u64 = 0
+    let ch: u64 = start
+    while ch != 0 {
+        if in_flow(u, ch) {
+            if margin_auto(u, ch, flex_start(b.main), owner_direction) { autos += 1 }
+            if margin_auto(u, ch, flex_end(b.main), owner_direction) { autos += 1 }
+            u[ch + LINE] = index
+            let margin: f32 = margin_for_axis(f, u, ch, b.main, b.inner_w)
+            let lead: f32 = if count == 0 { 0.0 } else { gap }
+            let basis: f32 = clamp_size(f, u, ch, b.direction, b.main, f[ch + OUT_BASIS], b.main_owner, b.owner_w)
+            if wraps && count > 0 && consumed + basis + margin + lead > b.inner_main { break }
+            consumed += basis + margin + lead
+            if flexible(f, u, ch, c) {
+                grow += grow_of(f, u, ch)
+                shrink += (0.0 - shrink_of(f, u, ch, c)) * f[ch + OUT_BASIS]
+            }
+            count += 1
+            last = ch
+        }
+        ch = next_of(u, ch)
+    }
+    if grow > 0.0 && grow < 1.0 { grow = 1.0 }
+    if shrink > 0.0 && shrink < 1.0 { shrink = 1.0 }
+    Line { start, end: ch, last, count, auto_margins: autos, consumed, grow, shrink, free: 0.0, main: 0.0, cross: 0.0 }
+}
+
+/// Freezes children whose minimum or maximum applies, and removes them from the free space.
+@overflow(wrap)
+priv fn distribute_first(f: [f32], u: [u32], c: Run, b: Box, line: Line) -> Line {
+    let l: Line = line
+    let delta: f32 = 0.0
+    let ch: u64 = l.start
+    while ch != l.end {
+        if in_flow(u, ch) {
+            let basis: f32 = clamp_size(f, u, ch, b.direction, b.main, f[ch + OUT_BASIS], b.main_owner, b.owner_w)
+            if l.free < 0.0 {
+                let k: f32 = (0.0 - shrink_of(f, u, ch, c)) * basis
+                if defined(k) && k != 0.0 {
+                    let base: f32 = basis + l.free / l.shrink * k
+                    let held: f32 = bound(f, u, ch, b.main, b.direction, base, b.inner_main, b.inner_w)
+                    if defined(base) && defined(held) && base != held {
+                        delta += held - basis
+                        l.shrink -= (0.0 - shrink_of(f, u, ch, c)) * f[ch + OUT_BASIS]
+                    }
+                }
+            } else if l.free > 0.0 {
+                let g: f32 = grow_of(f, u, ch)
+                if defined(g) && g != 0.0 {
+                    let base: f32 = basis + l.free / l.grow * g
+                    let held: f32 = bound(f, u, ch, b.main, b.direction, base, b.inner_main, b.inner_w)
+                    if defined(base) && defined(held) && base != held {
+                        delta += held - basis
+                        l.grow -= g
+                    }
+                }
+            }
+        }
+        ch = next_of(u, ch)
+    }
+    l.free -= delta
+    l
+}
+
+/// Whether a child stretches across the line.
+@inline
+priv fn stretches(f: [f32], u: [u32], n: u64, ch: u64, b: Box) -> bool {
+    !definite(f, u, ch, dim_of(b.cross), b.inner_cross)
+        && align_of(u, n, ch) == ALIGN_STRETCH
+        && !margin_auto(u, ch, flex_start(b.cross), b.direction)
+        && !margin_auto(u, ch, flex_end(b.cross), b.direction)
+}
+
+/// Sizes each child on the line and returns the space handed out.
+@overflow(wrap)
+priv fn distribute_second(mut f: [f32], mut u: [u32], c: Run, n: u64, b: Box, l: Line, depth: u32) -> f32 needs { Host } {
+    let row: bool = is_row(b.main)
+    let wraps: bool = u[n + WRAP] != NO_WRAP
+    let delta: f32 = 0.0
+    let ch: u64 = l.start
+    while ch != l.end {
+        if in_flow(u, ch) {
+            let basis: f32 = clamp_size(f, u, ch, b.direction, b.main, f[ch + OUT_BASIS], b.main_owner, b.owner_w)
+            let size: f32 = basis
+            if l.free < 0.0 {
+                let k: f32 = (0.0 - shrink_of(f, u, ch, c)) * basis
+                if k != 0.0 {
+                    let want: f32 = if l.shrink == 0.0 { basis + k } else { basis + (l.free / l.shrink) * k }
+                    size = bound(f, u, ch, b.main, b.direction, want, b.inner_main, b.inner_w)
+                }
+            } else if l.free > 0.0 {
+                let g: f32 = grow_of(f, u, ch)
+                if defined(g) && g != 0.0 {
+                    size = bound(f, u, ch, b.main, b.direction, basis + l.free / l.grow * g, b.inner_main, b.inner_w)
+                }
+            }
+            delta += size - basis
+
+            let margin_main: f32 = margin_for_axis(f, u, ch, b.main, b.inner_w)
+            let margin_cross: f32 = margin_for_axis(f, u, ch, b.cross, b.inner_w)
+            let main_size: f32 = size + margin_main
+            let cross_size: f32 = b.inner_cross
+            let cross_mode: u32 = STRETCH_FIT
+            let ratio: f32 = f[ch + ASPECT]
+            let stretch: bool = stretches(f, u, n, ch, b)
+            if defined(ratio) {
+                cross_size = if row { (main_size - margin_main) / ratio } else { (main_size - margin_main) * ratio }
+                cross_size += margin_cross
+            } else if stretch && defined(b.inner_cross) && b.cross_mode == STRETCH_FIT && !(wraps && b.overflows) {
+                cross_mode = STRETCH_FIT
+            } else if !definite(f, u, ch, dim_of(b.cross), b.inner_cross) {
+                cross_mode = if undefined(cross_size) { MAX_CONTENT } else { FIT_CONTENT }
+            } else {
+                cross_size = used_size(f, u, ch, dim_of(b.cross), b.direction, b.inner_cross, b.inner_w) + margin_cross
+                let loose: bool = u[ch + USED_DIM + dim_of(b.cross)] == PERCENT && b.cross_mode != STRETCH_FIT
+                cross_mode = if undefined(cross_size) || loose { MAX_CONTENT } else { STRETCH_FIT }
+            }
+            let sm: Sized = constrain(f, u, ch, b.direction, b.main, b.inner_main, b.inner_w, Sized { mode: STRETCH_FIT, size: main_size })
+            let sc: Sized = constrain(f, u, ch, b.direction, b.cross, b.inner_cross, b.inner_w, Sized { mode: cross_mode, size: cross_size })
+            let sw: Sized = if row { sm } else { sc }
+            let sh: Sized = if row { sc } else { sm }
+            visit(
+                mut f, mut u, c, ch, sw.size, sh.size, u[n + OUT_DIRECTION], sw.mode, sh.mode,
+                b.inner_w, b.inner_h, b.perform && !stretch, depth,
+            )
+            if u[ch + HAD_OVERFLOW] != 0 { u[n + HAD_OVERFLOW] = 1 }
+        }
+        ch = next_of(u, ch)
+    }
+    delta
+}
+
+@inline
+priv fn fallback_justify(j: u32) -> u32 { if j >= JUSTIFY_BETWEEN { JUSTIFY_START } else { j } }
+
+@inline
+priv fn fallback_align(a: u32) -> u32 { if a == ALIGN_STRETCH || a >= ALIGN_BETWEEN { ALIGN_START } else { a } }
+
+/// Places children along the main axis and finds the line's cross size.
+@overflow(wrap)
+priv fn justify(mut f: [f32], u: [u32], n: u64, b: Box, line: Line) -> Line {
+    let l: Line = line
+    let lead_inset: f32 = inset_at(f, u, n, flex_start(b.main), b.direction, b.owner_w)
+    let trail_inset: f32 = inset_at(f, u, n, flex_end(b.main), b.direction, b.owner_w)
+    if b.main_mode == FIT_CONTENT && l.free > 0.0 {
+        let lo: f32 = min_size(f, u, n, dim_of(b.main), b.direction, b.main_owner, b.owner_w)
+        l.free = if u[n + MIN_DIM + dim_of(b.main)] != 0 && defined(lo) {
+            max_or(0.0, lo - lead_inset - trail_inset - (b.inner_main - l.free))
+        } else { 0.0 }
+    }
+    let lead: f32 = 0.0
+    let between: f32 = gap_for_axis(f, u, n, b.main, b.inner_main)
+    let how: u32 = if l.free >= 0.0 { u[n + JUSTIFY] } else { fallback_justify(u[n + JUSTIFY]) }
+    if l.auto_margins == 0 {
+        let items: f32 = l.count.to_f32()
+        if how == JUSTIFY_CENTER {
+            lead = l.free / 2.0
+        } else if how == JUSTIFY_END {
+            lead = l.free
+        } else if how == JUSTIFY_BETWEEN {
+            if l.count > 1 { between += l.free / (l.count - 1).to_f32() }
+        } else if how == JUSTIFY_EVENLY {
+            lead = l.free / (l.count + 1).to_f32()
+            between += lead
+        } else if how == JUSTIFY_AROUND {
+            lead = 0.5 * l.free / items
+            between += lead * 2.0
+        }
+    }
+    l.main = lead_inset + lead
+    l.cross = 0.0
+    let ascent_max: f32 = 0.0
+    let descent_max: f32 = 0.0
+    let baseline: bool = is_baseline_layout(u, n)
+    let skip: bool = !b.perform && b.cross_mode == STRETCH_FIT
+    let edge: u64 = flex_start(b.main)
+    let share: f32 = l.free / l.auto_margins.to_f32()
+    let ch: u64 = l.start
+    while ch != l.end {
+        if in_flow(u, ch) {
+            if l.free > 0.0 && margin_auto(u, ch, edge, b.direction) { l.main += share }
+            if b.perform { f[ch + OUT_POSITION + edge] = f[ch + OUT_POSITION + edge] + l.main }
+            if ch != l.last { l.main += between }
+            if l.free > 0.0 && margin_auto(u, ch, flex_end(b.main), b.direction) { l.main += share }
+            if skip {
+                l.main += margin_for_axis(f, u, ch, b.main, b.inner_w) + f[ch + OUT_BASIS]
+                l.cross = b.inner_cross
+            } else {
+                l.main += outer_size(f, u, ch, b.main, b.inner_w)
+                if baseline {
+                    let ascent: f32 = baseline_of(f, u, ch) + margin_at(f, u, ch, TOP, b.direction, b.inner_w)
+                    let descent: f32 = f[ch + MEASURED + HEIGHT] + margin_for_axis(f, u, ch, COLUMN, b.inner_w) - ascent
+                    ascent_max = max_or(ascent_max, ascent)
+                    descent_max = max_or(descent_max, descent)
+                } else {
+                    l.cross = max_or(l.cross, outer_size(f, u, ch, b.cross, b.inner_w))
+                }
+            }
+        }
+        ch = next_of(u, ch)
+    }
+    l.main += trail_inset
+    if baseline { l.cross = ascent_max + descent_max }
+    l
+}
+
+/// Aligns the children of one line across it.
+@overflow(wrap)
+priv fn align_line(
+    mut f: [f32], mut u: [u32], c: Run, n: u64, b: Box, l: Line,
+    lead_inset: f32, container: f32, offset: f32, depth: u32,
+) needs { Host } {
+    let row: bool = is_row(b.main)
+    let wraps: bool = u[n + WRAP] != NO_WRAP
+    let start: u64 = flex_start(b.cross)
+    let end: u64 = flex_end(b.cross)
+    let ch: u64 = l.start
+    while ch != l.end {
+        if in_flow(u, ch) {
+            let lead: f32 = lead_inset
+            let align: u32 = align_of(u, n, ch)
+            let auto_start: bool = margin_auto(u, ch, start, b.direction)
+            let auto_end: bool = margin_auto(u, ch, end, b.direction)
+            if align == ALIGN_STRETCH && !auto_start && !auto_end {
+                if !definite(f, u, ch, dim_of(b.cross), b.inner_cross) {
+                    let main_size: f32 = f[ch + MEASURED + dim_of(b.main)]
+                    let ratio: f32 = f[ch + ASPECT]
+                    let cross_size: f32 = if defined(ratio) {
+                        margin_for_axis(f, u, ch, b.cross, b.inner_w) + (if row { main_size / ratio } else { main_size * ratio })
+                    } else { l.cross }
+                    main_size += margin_for_axis(f, u, ch, b.main, b.inner_w)
+                    let sm: Sized = constrain(f, u, ch, b.direction, b.main, b.inner_main, b.inner_w, Sized { mode: STRETCH_FIT, size: main_size })
+                    let sc: Sized = constrain(f, u, ch, b.direction, b.cross, b.inner_cross, b.inner_w, Sized { mode: STRETCH_FIT, size: cross_size })
+                    let w: f32 = if row { sm.size } else { sc.size }
+                    let h: f32 = if row { sc.size } else { sm.size }
+                    let fixed: bool = u[n + ALIGN_CONTENT] != ALIGN_STRETCH && wraps
+                    let wm: u32 = if undefined(w) || (!row && fixed) { MAX_CONTENT } else { STRETCH_FIT }
+                    let hm: u32 = if undefined(h) || (row && fixed) { MAX_CONTENT } else { STRETCH_FIT }
+                    visit(mut f, mut u, c, ch, w, h, b.direction, wm, hm, b.inner_w, b.inner_h, true, depth)
+                }
+            } else {
+                let left: f32 = container - outer_size(f, u, ch, b.cross, b.inner_w)
+                if auto_start && auto_end {
+                    lead += max_or(0.0, left / 2.0)
+                } else if auto_end {
+                } else if auto_start {
+                    lead += max_or(0.0, left)
+                } else if align == ALIGN_START {
+                } else if align == ALIGN_CENTER {
+                    lead += left / 2.0
+                } else {
+                    lead += left
+                }
+            }
+            f[ch + OUT_POSITION + start] = f[ch + OUT_POSITION + start] + (offset + lead)
+        }
+        ch = next_of(u, ch)
+    }
+}
+
+/// Distributes lines across a wrapping (or baseline-aligned) container.
+@overflow(wrap)
+priv fn align_lines(
+    mut f: [f32], mut u: [u32], c: Run, n: u64, b: Box,
+    lines: u32, lead_inset: f32, cross_gap: f32, remaining: f32, depth: u32,
+) needs { Host } {
+    let row: bool = is_row(b.main)
+    let count: f32 = lines.to_f32()
+    let per_line: f32 = 0.0
+    let at: f32 = lead_inset
+    let extra: f32 = 0.0
+    let how: u32 = if remaining >= 0.0 { u[n + ALIGN_CONTENT] } else { fallback_align(u[n + ALIGN_CONTENT]) }
+    if how == ALIGN_END {
+        at += remaining
+    } else if how == ALIGN_CENTER {
+        at += remaining / 2.0
+    } else if how == ALIGN_STRETCH {
+        extra = remaining / count
+    } else if how == ALIGN_AROUND {
+        at += remaining / (2.0 * count)
+        per_line = remaining / count
+    } else if how == ALIGN_EVENLY {
+        at += remaining / (lines + 1).to_f32()
+        per_line = remaining / (lines + 1).to_f32()
+    } else if how == ALIGN_BETWEEN {
+        if lines > 1 { per_line = remaining / (lines - 1).to_f32() }
+    }
+    let start: u64 = flex_start(b.cross)
+    let cross_dim: u64 = dim_of(b.cross)
+    let from: u64 = first_of(u, n)
+    for i in 0..lines {
+        let height: f32 = 0.0
+        let ascent_max: f32 = 0.0
+        let descent_max: f32 = 0.0
+        let ch: u64 = from
+        while ch != 0 {
+            if in_flow(u, ch) {
+                if u[ch + LINE] != i { break }
+                if f[ch + MEASURED + cross_dim] >= 0.0 {
+                    height = max_or(height, outer_size(f, u, ch, b.cross, b.inner_w))
+                }
+                if align_of(u, n, ch) == ALIGN_BASELINE {
+                    let ascent: f32 = baseline_of(f, u, ch) + margin_at(f, u, ch, TOP, b.direction, b.inner_w)
+                    let descent: f32 = f[ch + MEASURED + HEIGHT] + margin_for_axis(f, u, ch, COLUMN, b.inner_w) - ascent
+                    ascent_max = max_or(ascent_max, ascent)
+                    descent_max = max_or(descent_max, descent)
+                    height = max_or(height, ascent_max + descent_max)
+                }
+            }
+            ch = next_of(u, ch)
+        }
+        let until: u64 = ch
+        if i != 0 { at += cross_gap }
+        height += extra
+        ch = from
+        while ch != until {
+            if in_flow(u, ch) {
+                let align: u32 = align_of(u, n, ch)
+                if align == ALIGN_START {
+                    f[ch + OUT_POSITION + start] = at + position_at(f, u, ch, start, b.direction, b.inner_w)
+                } else if align == ALIGN_END {
+                    f[ch + OUT_POSITION + start] = at + height - margin_at(f, u, ch, flex_end(b.cross), b.direction, b.inner_w) - f[ch + MEASURED + cross_dim]
+                } else if align == ALIGN_CENTER {
+                    f[ch + OUT_POSITION + start] = at + (height - f[ch + MEASURED + cross_dim]) / 2.0
+                } else if align == ALIGN_STRETCH {
+                    f[ch + OUT_POSITION + start] = at + margin_at(f, u, ch, start, b.direction, b.inner_w)
+                    if !definite(f, u, ch, cross_dim, b.inner_cross) {
+                        let mw: f32 = f[ch + MEASURED + WIDTH]
+                        let mh: f32 = f[ch + MEASURED + HEIGHT]
+                        let w: f32 = if row { mw + margin_for_axis(f, u, ch, b.main, b.inner_w) } else { per_line + height }
+                        let h: f32 = if row { per_line + height } else { mh + margin_for_axis(f, u, ch, b.cross, b.inner_w) }
+                        if !(close(w, mw) && close(h, mh)) {
+                            visit(mut f, mut u, c, ch, w, h, b.direction, STRETCH_FIT, STRETCH_FIT, b.inner_w, b.inner_h, true, depth)
+                        }
+                    }
+                } else if align == ALIGN_BASELINE {
+                    f[ch + OUT_POSITION + TOP] = at + ascent_max - baseline_of(f, u, ch) + position_at(f, u, ch, TOP, b.direction, b.inner_cross)
+                }
+            }
+            ch = next_of(u, ch)
+        }
+        from = until
+        at = at + per_line + height
+    }
+}
+
+@inline
+priv fn reversed(axis: u32) -> bool { axis == ROW_REVERSE || axis == COLUMN_REVERSE }
+
+@inline
+@overflow(wrap)
+priv fn opposite(f: [f32], position: f32, axis: u32, container: u64, n: u64) -> f32 {
+    f[container + MEASURED + dim_of(axis)] - f[n + MEASURED + dim_of(axis)] - position
+}
+
+@inline
+@overflow(wrap)
+priv fn set_trailing(mut f: [f32], container: u64, ch: u64, axis: u32) {
+    f[ch + OUT_POSITION + flex_end(axis)] = opposite(f, f[ch + OUT_POSITION + flex_start(axis)], axis, container, ch)
+}
+
+@overflow(wrap)
+priv fn lay_out(
+    mut f: [f32], mut u: [u32], c: Run, n: u64, avail_w: f32, avail_h: f32, owner_direction: u32,
+    wm: u32, hm: u32, owner_w: f32, owner_h: f32, perform: bool, depth: u32,
+) needs { Host } {
+    let direction: u32 = direction_of(u, n, owner_direction)
+    u[n + OUT_DIRECTION] = direction
+    for e in 0..4 {
+        f[n + OUT_MARGIN + e] = margin_at(f, u, n, e, direction, owner_w)
+        f[n + OUT_BORDER + e] = border_at(f, u, n, e, direction)
+        f[n + OUT_PADDING + e] = padding_at(f, u, n, e, direction, owner_w)
+    }
+    let lead: u64 = if direction == LTR { LEFT } else { RIGHT }
+    let trail: u64 = if direction == LTR { RIGHT } else { LEFT }
+    let outer_w: f32 = avail_w - (f[n + OUT_MARGIN + lead] + f[n + OUT_MARGIN + trail])
+    let outer_h: f32 = avail_h - (f[n + OUT_MARGIN + TOP] + f[n + OUT_MARGIN + BOTTOM])
+
+    if u[n + FLAGS] & FLAG_MEASURE != 0 {
+        measure_leaf(mut f, u, n, direction, outer_w, outer_h, wm, hm, owner_w, owner_h)
+        return
+    }
+    let children: u32 = u[n + CHILD_COUNT]
+    if children == 0 {
+        measure_empty(mut f, u, n, direction, outer_w, outer_h, wm, hm, owner_w, owner_h)
+        return
+    }
+    if !perform && measure_fixed(mut f, u, n, direction, outer_w, outer_h, wm, hm, owner_w, owner_h) { return }
+    u[n + HAD_OVERFLOW] = 0
+
+    let main: u32 = resolve_axis(u[n + FLEX_DIRECTION], direction)
+    let cross: u32 = cross_axis(main, direction)
+    let row: bool = is_row(main)
+    let wraps: bool = u[n + WRAP] != NO_WRAP
+    let main_owner: f32 = if row { owner_w } else { owner_h }
+    let cross_owner: f32 = if row { owner_h } else { owner_w }
+    let inset_main: f32 = inset_for_axis(f, u, n, main, direction, owner_w)
+    let inset_cross: f32 = inset_for_axis(f, u, n, cross, direction, owner_w)
+    let lead_cross: f32 = inset_at(f, u, n, flex_start(cross), direction, owner_w)
+    let main_mode: u32 = if row { wm } else { hm }
+    let cross_mode: u32 = if row { hm } else { wm }
+    let inset_row: f32 = if row { inset_main } else { inset_cross }
+    let inset_col: f32 = if row { inset_cross } else { inset_main }
+    let inner_w: f32 = inner_size(f, u, n, direction, WIDTH, outer_w, inset_row, owner_w, owner_w)
+    let inner_h: f32 = inner_size(f, u, n, direction, HEIGHT, outer_h, inset_col, owner_h, owner_w)
+    let inner_main: f32 = if row { inner_w } else { inner_h }
+    let inner_cross: f32 = if row { inner_h } else { inner_w }
+
+    let total: f32 = children_basis(mut f, mut u, c, n, inner_w, inner_h, wm, hm, direction, main, perform, depth)
+    if children > 1 { total += gap_for_axis(f, u, n, main, inner_main) * (children - 1).to_f32() }
+    let overflows: bool = main_mode != MAX_CONTENT && total > inner_main
+    if wraps && overflows && main_mode == FIT_CONTENT { main_mode = STRETCH_FIT }
+
+    let b: Box = Box {
+        main, cross, direction, owner_w, main_owner, inner_main, inner_cross, inner_w, inner_h,
+        main_mode, cross_mode, overflows, perform,
+    }
+    let cross_gap: f32 = gap_for_axis(f, u, n, cross, inner_cross)
+    let lines: u32 = 0
+    let total_cross: f32 = 0.0
+    let max_main: f32 = 0.0
+    let skip: bool = !perform && cross_mode == STRETCH_FIT
+    let at: u64 = first_of(u, n)
+    while at != 0 {
+        let l: Line = collect_line(f, mut u, c, n, owner_direction, b, at, lines)
+        at = l.end
+        let by_content: bool = false
+        if main_mode != STRETCH_FIT {
+            let inset: f32 = if row { inset_row } else { inset_col }
+            let lo: f32 = min_size(f, u, n, dim_of(main), direction, main_owner, owner_w) - inset
+            let hi: f32 = max_size(f, u, n, dim_of(main), direction, main_owner, owner_w) - inset
+            if l.consumed < lo {
+                b.inner_main = lo
+            } else if l.consumed > hi {
+                b.inner_main = hi
+            } else {
+                let legacy: bool = c.errata & ERRATA_STRETCH_BASIS != 0
+                if !legacy && (l.grow == 0.0 || grow_of(f, u, n) == 0.0) { b.inner_main = l.consumed }
+                by_content = !legacy
+            }
+        }
+        if !by_content && defined(b.inner_main) {
+            l.free = b.inner_main - l.consumed
+        } else if l.consumed < 0.0 {
+            l.free = 0.0 - l.consumed
+        }
+        if !skip {
+            let before: f32 = l.free
+            l = distribute_first(f, u, c, b, l)
+            l.free = before - distribute_second(mut f, mut u, c, n, b, l, depth)
+        }
+        if l.free < 0.0 { u[n + HAD_OVERFLOW] = 1 }
+        l = justify(mut f, u, n, b, l)
+
+        let container: f32 = inner_cross
+        if cross_mode != STRETCH_FIT {
+            container = bound(f, u, n, cross, direction, l.cross + inset_cross, cross_owner, owner_w) - inset_cross
+        }
+        if !wraps {
+            if cross_mode == STRETCH_FIT { l.cross = inner_cross }
+            l.cross = bound(f, u, n, cross, direction, l.cross + inset_cross, cross_owner, owner_w) - inset_cross
+        }
+        if perform { align_line(mut f, mut u, c, n, b, l, lead_cross, container, total_cross, depth) }
+        total_cross += l.cross + (if lines != 0 { cross_gap } else { 0.0 })
+        max_main = max_or(max_main, l.main)
+        lines += 1
+    }
+
+    if perform && (wraps || is_baseline_layout(u, n)) {
+        let full: f32 = if cross_mode == STRETCH_FIT {
+            inner_cross + inset_cross
+        } else if definite(f, u, n, dim_of(cross), cross_owner) {
+            used_size(f, u, n, dim_of(cross), direction, cross_owner, owner_w)
+        } else { total_cross + inset_cross }
+        let inner: f32 = bound(f, u, n, cross, direction, full, owner_h, owner_w) - inset_cross
+        align_lines(mut f, mut u, c, n, b, lines, lead_cross, cross_gap, inner - total_cross, depth)
+    }
+
+    set_measured(mut f, u, n, direction, outer_w, outer_h, owner_w, owner_h)
+    let scroll: bool = u[n + OVERFLOW] == SCROLL
+    if main_mode == MAX_CONTENT || (!scroll && main_mode == FIT_CONTENT) {
+        f[n + MEASURED + dim_of(main)] = bound(f, u, n, main, direction, max_main, main_owner, owner_w)
+    } else if main_mode == FIT_CONTENT {
+        f[n + MEASURED + dim_of(main)] = max_or(
+            min_or(b.inner_main + inset_main, clamp_size(f, u, n, direction, main, max_main, main_owner, owner_w)),
+            inset_main,
+        )
+    }
+    if cross_mode == MAX_CONTENT || (!scroll && cross_mode == FIT_CONTENT) {
+        f[n + MEASURED + dim_of(cross)] = bound(f, u, n, cross, direction, total_cross + inset_cross, cross_owner, owner_w)
+    } else if cross_mode == FIT_CONTENT {
+        f[n + MEASURED + dim_of(cross)] = max_or(
+            min_or(inner_cross + inset_cross, clamp_size(f, u, n, direction, cross, total_cross + inset_cross, cross_owner, owner_w)),
+            inset_cross,
+        )
+    }
+    if !perform { return }
+
+    if u[n + WRAP] == WRAP_REVERSE {
+        let edge: u64 = flex_start(cross)
+        let ch: u64 = first_of(u, n)
+        while ch != 0 {
+            if u[ch + POSITION_TYPE] != ABSOLUTE {
+                f[ch + OUT_POSITION + edge] = f[n + MEASURED + dim_of(cross)] - f[ch + OUT_POSITION + edge] - f[ch + MEASURED + dim_of(cross)]
+            }
+            ch = next_of(u, ch)
+        }
+    }
+    if reversed(main) || reversed(cross) {
+        let ch: u64 = first_of(u, n)
+        while ch != 0 {
+            if in_flow(u, ch) {
+                if reversed(main) { set_trailing(mut f, n, ch, main) }
+                if reversed(cross) { set_trailing(mut f, n, ch, cross) }
+            }
+            ch = next_of(u, ch)
+        }
+    }
+    if u[n + POSITION_TYPE] != STATIC || u[n + FLAGS] & FLAG_CONTAINING_BLOCK != 0 || depth == 1 {
+        let mode: u32 = if row { main_mode } else { cross_mode }
+        let _ = place_absolutes(mut f, mut u, c, n, n, mode, direction, depth, 0.0, 0.0, inner_w, inner_h)
+    }
+}
+
+/// Whether an earlier measurement of one dimension still answers this request.
+priv fn axis_reusable(mode: u32, avail: f32, last_mode: u32, last_avail: f32, last: f32, margin: f32, scale: f32) -> bool {
+    let now: f32 = if scale != 0.0 { snap(avail.to_f64(), scale.to_f64(), false, false) } else { avail }
+    let was: f32 = if scale != 0.0 { snap(last_avail.to_f64(), scale.to_f64(), false, false) } else { last_avail }
+    if last_mode == mode && close(was, now) { return true }
+    let size: f32 = avail - margin
+    if mode == STRETCH_FIT { return close(size, last) }
+    if mode != FIT_CONTENT { return false }
+    if last_mode == MAX_CONTENT { return size >= last || close(size, last) }
+    last_mode == FIT_CONTENT && defined(last_avail) && defined(size) && defined(last)
+        && last_avail > size && (last <= size || close(size, last))
+}
+
+@overflow(wrap)
+priv fn entry_reusable(
+    f: [f32], u: [u32], c: Run, n: u64, entry: u64, w: f32, h: f32, wm: u32, hm: u32, margin_w: f32, margin_h: f32,
+) -> bool {
+    let e: u64 = n + CACHE + entry * 4
+    let m: u64 = n + CACHE_MODE + entry * 2
+    if f[e + 2] < 0.0 || f[e + 3] < 0.0 { return false }
+    axis_reusable(wm, w, u[m], f[e], f[e + 2], margin_w, c.scale)
+        && axis_reusable(hm, h, u[m + 1], f[e + 1], f[e + 3], margin_h, c.scale)
+}
+
+@inline
+@overflow(wrap)
+priv fn entry_same(f: [f32], u: [u32], n: u64, entry: u64, w: f32, h: f32, wm: u32, hm: u32) -> bool {
+    let e: u64 = n + CACHE + entry * 4
+    let m: u64 = n + CACHE_MODE + entry * 2
+    u[m] == wm && u[m + 1] == hm && close(f[e], w) && close(f[e + 1], h)
+}
+
+const MISS: u64 = 99
+
+@overflow(wrap)
+priv fn find_cached(
+    f: [f32], u: [u32], c: Run, n: u64, w: f32, h: f32, wm: u32, hm: u32, owner_w: f32, perform: bool,
+) -> u64 {
+    let count: u64 = u[n + CACHE_COUNT].to_u64()
+    if u[n + FLAGS] & FLAG_MEASURE != 0 {
+        let mw: f32 = margin_for_axis(f, u, n, ROW, owner_w)
+        let mh: f32 = margin_for_axis(f, u, n, COLUMN, owner_w)
+        for i in 0..count + 1 {
+            if entry_reusable(f, u, c, n, i, w, h, wm, hm, mw, mh) { return i }
+        }
+    } else if perform {
+        if entry_same(f, u, n, 0, w, h, wm, hm) { return 0 }
+    } else {
+        for i in 1..count + 1 {
+            if entry_same(f, u, n, i, w, h, wm, hm) { return i }
+        }
+    }
+    MISS
+}
+
+/// Lays a node out, or reuses an earlier answer. Returns whether work was done.
+@overflow(wrap)
+priv fn visit(
+    mut f: [f32], mut u: [u32], c: Run, n: u64, w: f32, h: f32, owner_direction: u32,
+    wm: u32, hm: u32, owner_w: f32, owner_h: f32, perform: bool, parent_depth: u32,
+) -> bool needs { Host } {
+    let fresh: bool = (u[n + DIRTY] != 0 && u[n + GENERATION] != c.generation)
+        || u[n + LAST_OWNER_DIRECTION] != owner_direction
+    if fresh {
+        u[n + CACHE_COUNT] = 0
+        clear_cache_entry(mut f, mut u, n, 0)
+    }
+    let hit: u64 = find_cached(f, u, c, n, w, h, wm, hm, owner_w, perform)
+    if !fresh && hit != MISS {
+        f[n + MEASURED + WIDTH] = f[n + CACHE + hit * 4 + 2]
+        f[n + MEASURED + HEIGHT] = f[n + CACHE + hit * 4 + 3]
+    } else {
+        lay_out(mut f, mut u, c, n, w, h, owner_direction, wm, hm, owner_w, owner_h, perform, parent_depth + 1)
+        u[n + LAST_OWNER_DIRECTION] = owner_direction
+        if hit == MISS {
+            if u[n + CACHE_COUNT] == MAX_MEASUREMENTS { u[n + CACHE_COUNT] = 0 }
+            let entry: u64 = 0
+            if !perform {
+                u[n + CACHE_COUNT] = u[n + CACHE_COUNT] + 1
+                entry = u[n + CACHE_COUNT].to_u64()
+            }
+            f[n + CACHE + entry * 4] = w
+            f[n + CACHE + entry * 4 + 1] = h
+            f[n + CACHE + entry * 4 + 2] = f[n + MEASURED + WIDTH]
+            f[n + CACHE + entry * 4 + 3] = f[n + MEASURED + HEIGHT]
+            u[n + CACHE_MODE + entry * 2] = wm
+            u[n + CACHE_MODE + entry * 2 + 1] = hm
+        }
+    }
+    if perform {
+        f[n + OUT_DIM + WIDTH] = f[n + MEASURED + WIDTH]
+        f[n + OUT_DIM + HEIGHT] = f[n + MEASURED + HEIGHT]
+        u[n + NEW_LAYOUT] = 1
+        u[n + DIRTY] = 0
+    }
+    u[n + GENERATION] = c.generation
+    fresh || hit == MISS
+}
+
+/// Lays out the tree under `root`. Both slices hold every node; see record.blood.
+@export("flex_layout")
+@overflow(wrap)
+pub fn flex_layout(
+    mut f: [f32], mut u: [u32], root: u32, owner_w: f32, owner_h: f32, owner_direction: u32,
+    generation: u32, errata: u32, web_defaults: u32, web_basis: u32, scale: f32,
+) needs { Host } {
+    let n: u64 = root.to_u64()
+    let c: Run = Run { generation, errata, web_defaults: web_defaults != 0, web_basis: web_basis != 0, scale }
+    process_dimensions(mut f, mut u, n)
+    let direction: u32 = direction_of(u, n, owner_direction)
+    let w: f32 = owner_w
+    let wm: u32 = if undefined(w) { MAX_CONTENT } else { STRETCH_FIT }
+    let max_w: f32 = max_size(f, u, n, WIDTH, direction, owner_w, owner_w)
+    if definite(f, u, n, WIDTH, owner_w) {
+        w = used_size(f, u, n, WIDTH, direction, owner_w, owner_w) + margin_for_axis(f, u, n, ROW, owner_w)
+        wm = STRETCH_FIT
+    } else if defined(max_w) {
+        w = max_w
+        wm = FIT_CONTENT
+    }
+    let h: f32 = owner_h
+    let hm: u32 = if undefined(h) { MAX_CONTENT } else { STRETCH_FIT }
+    let max_h: f32 = max_size(f, u, n, HEIGHT, direction, owner_h, owner_w)
+    if definite(f, u, n, HEIGHT, owner_h) {
+        h = used_size(f, u, n, HEIGHT, direction, owner_h, owner_w) + margin_for_axis(f, u, n, COLUMN, owner_w)
+        hm = STRETCH_FIT
+    } else if defined(max_h) {
+        h = max_h
+        hm = FIT_CONTENT
+    }
+    if visit(mut f, mut u, c, n, w, h, owner_direction, wm, hm, owner_w, owner_h, true, 0) {
+        set_position(mut f, u, n, u[n + OUT_DIRECTION], owner_w, owner_h)
+        if scale != 0.0 { round_tree(mut f, u, n, scale.to_f64(), 0.0, 0.0) }
+    }
+}

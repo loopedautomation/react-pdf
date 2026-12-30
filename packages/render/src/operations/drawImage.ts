@@ -3,6 +3,7 @@ import { Image } from '@react-pdf/image';
 
 import resolveObjectFit from '../utils/resolveObjectFit';
 import { Context } from '../types';
+import embedImage from './embedImage';
 
 type DrawImageOptions = {
   x: number;
@@ -57,7 +58,7 @@ const drawImage = (ctx: Context, options: DrawImageOptions) => {
       ctx.openImage(src);
 
     if (!embeddedImage.obj) {
-      embeddedImage.embed(ctx);
+      embedImage(ctx, embeddedImage);
     }
   }
 

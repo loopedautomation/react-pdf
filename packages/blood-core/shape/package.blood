@@ -1,0 +1,5 @@
+Package {
+    name: "shapecore"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["shape_substitute", "shape_position", "shape_kern"] }
+}

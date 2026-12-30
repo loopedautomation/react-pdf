@@ -1,0 +1,286 @@
+// OpenType shaping: a port of fontkit v3's GPOSProcessor.js.
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace shapecore
+
+// Four numbers per glyph, in font units.
+const X_ADVANCE: u64 = 0
+const Y_ADVANCE: u64 = 1
+const X_OFFSET: u64 = 2
+const Y_OFFSET: u64 = 3
+
+@derive(Copy)
+struct Point { x: f64, y: f64 }
+
+/// The change a variable font asks for at a value. `r` holds how much each region applies;
+/// it is empty when the font has no variation set.
+@overflow(wrap)
+priv fn delta(t: [u8], r: [f64], s: Shape, device: u64) -> f64 {
+    let outer: u64 = u16_at(t, device)
+    let inner: u64 = u16_at(t, device + 2)
+    if outer >= u16_at(t, s.variations + 6) { return 0.0 }
+    let offset: u64 = u32_at(t, s.variations + 8 + outer * 4)
+    assert offset != 0
+    let data: u64 = s.variations + offset
+    if inner >= u16_at(t, data) { return 0.0 }
+    let words: u64 = u16_at(t, data + 2)
+    let regions: u64 = u16_at(t, data + 4)
+    let row: u64 = data + 6 + regions * 2 + inner * (words + regions)
+    let sum: f64 = 0.0
+    for i in 0..regions {
+        let change: f64 = if i < words {
+            i16_at(t, row + i * 2)
+        } else {
+            let raw: f64 = t[row + words + i].to_f64()
+            if raw >= 128.0 { raw - 256.0 } else { raw }
+        }
+        sum += change * r[u16_at(t, data + 6 + i * 2)]
+    }
+    sum
+}
+
+priv fn varies(r: [f64], s: Shape) -> bool { r.len() > 0 && s.variations != 0 }
+
+@overflow(wrap)
+priv fn value_size(format: u64) -> u64 {
+    let size: u64 = 0
+    for bit in 0..8 {
+        if (format >> bit) & 1 != 0 { size += 2 }
+    }
+    size
+}
+
+/// Adds a value record to the position of glyph `i`. Device offsets are from the subtable.
+@overflow(wrap)
+priv fn adjust(t: [u8], mut p: [f64], r: [f64], s: Shape, i: i64, format: u64, value: u64, sub: u64) {
+    assert present(s, i)
+    let at: u64 = i.to_u64() * 4
+    let field: u64 = value
+    // The low four bits are x and y placement, then x and y advance; the next four are their devices.
+    for bit in 0..8 {
+        if (format >> bit) & 1 != 0 {
+            let slot: u64 = at + ((bit & 3) ^ 2)
+            if bit < 4 {
+                p[slot] = p[slot] + i16_at(t, field)
+            } else if varies(r, s) && u16_at(t, field) != 0 {
+                p[slot] = p[slot] + delta(t, r, s, sub + u16_at(t, field))
+            }
+            field += 2
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn anchor(t: [u8], r: [f64], s: Shape, at: u64) -> Point {
+    let format: u64 = u16_at(t, at)
+    assert format >= 1 && format <= 3
+    let point: Point = Point { x: i16_at(t, at + 2), y: i16_at(t, at + 4) }
+    if format == 3 && varies(r, s) {
+        let x: u64 = u16_at(t, at + 6)
+        let y: u64 = u16_at(t, at + 8)
+        if x != 0 { point.x = point.x + delta(t, r, s, at + x) }
+        if y != 0 { point.y = point.y + delta(t, r, s, at + y) }
+    }
+    point
+}
+
+/// Hangs the current mark from an anchor of glyph `base`. `rows` lists anchors by row and mark class.
+@overflow(wrap)
+priv fn hang(
+    t: [u8], mut g: [u32], mut p: [f64], r: [f64], s: Shape,
+    marks: u64, mark: u64, classes: u64, rows: u64, row: u64, base: i64,
+) {
+    assert mark < u16_at(t, marks) && row < u16_at(t, rows)
+    let class: u64 = u16_at(t, marks + 2 + mark * 4)
+    let own: u64 = u16_at(t, marks + 4 + mark * 4)
+    if class >= classes { return }
+    let other: u64 = u16_at(t, rows + 2 + (row * classes + class) * 2)
+    if own == 0 || other == 0 { return }
+    let from: Point = anchor(t, r, s, rows + other)
+    let to: Point = anchor(t, r, s, marks + own)
+    let i: u64 = s.index.to_u64()
+    p[i * 4 + X_OFFSET] = from.x - to.x
+    p[i * 4 + Y_OFFSET] = from.y - to.y
+    g[i * STRIDE + ATTACHED] = (base + 1).to_u32()
+}
+
+@overflow(wrap)
+priv fn position_pair(t: [u8], g: [u32], mut p: [f64], r: [f64], s: Shape, sub: u64) -> bool {
+    let next: i64 = peek(t, g, s, 1)
+    if !present(s, next) { return false }
+    let id: u64 = current(g, s)
+    let index: u64 = covered(t, follow(t, sub, sub + 2), id)
+    if index == NONE { return false }
+    let second: u64 = g[record(s, next) + ID].to_u64()
+    let format1: u64 = u16_at(t, sub + 4)
+    let format2: u64 = u16_at(t, sub + 6)
+    let size1: u64 = value_size(format1)
+    let size: u64 = size1 + value_size(format2)
+    let value: u64 = NONE
+    if u16_at(t, sub) == 1 {
+        let set: u64 = entry(t, sub, sub + 8, index)
+        let low: u64 = 0
+        let high: u64 = u16_at(t, set)
+        while low < high {
+            let middle: u64 = (low + high) >> 1
+            if u16_at(t, set + 2 + middle * (size + 2)) < second { low = middle + 1 } else { high = middle }
+        }
+        let at: u64 = set + 2 + low * (size + 2)
+        if low >= u16_at(t, set) || u16_at(t, at) != second { return false }
+        value = at + 2
+    } else {
+        let class1: u64 = class_of(t, follow(t, sub, sub + 8), id)
+        let class2: u64 = class_of(t, follow(t, sub, sub + 10), second)
+        let columns: u64 = u16_at(t, sub + 14)
+        assert class1 < u16_at(t, sub + 12) && class2 < columns
+        value = sub + 16 + (class1 * columns + class2) * size
+    }
+    adjust(t, mut p, r, s, s.index, format1, value, sub)
+    adjust(t, mut p, r, s, next, format2, value + size1, sub)
+    true
+}
+
+/// Joins the exit of a glyph to the entry of the next, left to right.
+@overflow(wrap)
+priv fn position_cursive(t: [u8], mut g: [u32], mut p: [f64], r: [f64], s: Shape, sub: u64) -> bool {
+    let next: i64 = peek(t, g, s, 1)
+    if !present(s, next) { return false }
+    let coverage: u64 = follow(t, sub, sub + 2)
+    let count: u64 = u16_at(t, sub + 4)
+    let from: u64 = covered(t, coverage, current(g, s))
+    if from >= count { return false }
+    let exit_at: u64 = u16_at(t, sub + 8 + from * 4)
+    if exit_at == 0 { return false }
+    let to: u64 = covered(t, coverage, g[record(s, next) + ID].to_u64())
+    if to >= count { return false }
+    let entry_at: u64 = u16_at(t, sub + 6 + to * 4)
+    if entry_at == 0 { return false }
+    let start: Point = anchor(t, r, s, sub + entry_at)
+    let end: Point = anchor(t, r, s, sub + exit_at)
+    let i: u64 = s.index.to_u64()
+    let j: u64 = next.to_u64()
+    p[i * 4 + X_ADVANCE] = end.x + p[i * 4 + X_OFFSET]
+    let shift: f64 = start.x + p[j * 4 + X_OFFSET]
+    p[j * 4 + X_ADVANCE] = p[j * 4 + X_ADVANCE] - shift
+    p[j * 4 + X_OFFSET] = p[j * 4 + X_OFFSET] - shift
+    if s.flags & RIGHT_TO_LEFT != 0 {
+        g[i * STRIDE + CURSIVE] = (j + 1).to_u32()
+        p[i * 4 + Y_OFFSET] = start.y - end.y
+    } else {
+        g[j * STRIDE + CURSIVE] = (i + 1).to_u32()
+        p[i * 4 + Y_OFFSET] = end.y - start.y
+    }
+    true
+}
+
+/// The glyph a mark goes on: the nearest one before it that is not a mark.
+@overflow(wrap)
+priv fn base_before(g: [u32], s: Shape, whole: bool) -> i64 {
+    let i: i64 = s.index - 1
+    while i >= 0 {
+        let at: u64 = i.to_u64() * STRIDE
+        if g[at + KIND] & MARK == 0 && !(whole && g[at + COMPONENT] > 1) { return i }
+        i -= 1
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn position_mark(t: [u8], mut g: [u32], mut p: [f64], r: [f64], s: Shape, kind: u64, sub: u64) -> bool {
+    let at: u64 = record(s, s.index)
+    let mark: u64 = covered(t, follow(t, sub, sub + 2), g[at + ID].to_u64())
+    if mark == NONE { return false }
+    let base: i64 = if kind == 6 { peek(t, g, s, -1) } else { base_before(g, s, kind == 4) }
+    if !present(s, base) { return false }
+    let on: u64 = record(s, base)
+    if kind == 6 {
+        if g[on + KIND] & MARK == 0 { return false }
+        // Both marks have to sit on the same part, unless one is a ligature of marks itself.
+        let own: u32 = g[at + LIGATURE]
+        let other: u32 = g[on + LIGATURE]
+        let good: bool = if own == other {
+            own == 0 || g[at + COMPONENT] == g[on + COMPONENT]
+        } else {
+            own != 0 && g[at + COMPONENT] <= 1 || other != 0 && g[on + COMPONENT] <= 1
+        }
+        if !good { return false }
+    }
+    let row: u64 = covered(t, follow(t, sub, sub + 4), g[on + ID].to_u64())
+    if row == NONE { return false }
+    let classes: u64 = u16_at(t, sub + 6)
+    let marks: u64 = follow(t, sub, sub + 8)
+    let rows: u64 = follow(t, sub, sub + 10)
+    if kind != 5 {
+        hang(t, mut g, mut p, r, s, marks, mark, classes, rows, row, base)
+        return true
+    }
+    let parts: u64 = entry(t, rows, rows, row)
+    let length: u32 = g[on + LENGTH]
+    assert length > 0
+    let own: u32 = g[at + COMPONENT]
+    let same: bool = g[on + LIGATURE] != 0 && g[on + LIGATURE] == g[at + LIGATURE] && own > 1
+    let part: u32 = if same && own - 1 < length { own - 1 } else { length }
+    hang(t, mut g, mut p, r, s, marks, mark, classes, parts, part.to_u64() - 1, base)
+    true
+}
+
+@overflow(wrap)
+priv fn position(t: [u8], mut g: [u32], mut p: [f64], r: [f64], s: Shape, kind: u64, sub: u64) -> bool {
+    assert kind >= 1 && kind <= 6
+    if kind == 2 { return position_pair(t, g, mut p, r, s, sub) }
+    if kind == 3 { return position_cursive(t, mut g, mut p, r, s, sub) }
+    if kind >= 4 { return position_mark(t, mut g, mut p, r, s, kind, sub) }
+    let index: u64 = covered(t, follow(t, sub, sub + 2), current(g, s))
+    if index == NONE { return false }
+    let format: u64 = u16_at(t, sub + 4)
+    if u16_at(t, sub) == 1 {
+        adjust(t, mut p, r, s, s.index, format, sub + 6, sub)
+    } else {
+        assert index < u16_at(t, sub + 6)
+        adjust(t, mut p, r, s, s.index, format, sub + 8 + index * value_size(format), sub)
+    }
+    true
+}
+
+/// Moves a glyph with the one it is joined to.
+@overflow(wrap)
+priv fn settle_cursive(mut g: [u32], mut p: [f64], i: u64) {
+    let link: u64 = g[i * STRIDE + CURSIVE].to_u64()
+    if link == 0 { return }
+    g[i * STRIDE + CURSIVE] = 0
+    settle_cursive(mut g, mut p, link - 1)
+    p[i * 4 + Y_OFFSET] = p[i * 4 + Y_OFFSET] + p[(link - 1) * 4 + Y_OFFSET]
+}
+
+@overflow(wrap)
+priv fn settle_mark(g: [u32], mut p: [f64], i: u64) {
+    let link: u64 = g[i * STRIDE + ATTACHED].to_u64()
+    if link == 0 { return }
+    let base: u64 = link - 1
+    let x: f64 = p[i * 4 + X_OFFSET] + p[base * 4 + X_OFFSET]
+    let y: f64 = p[i * 4 + Y_OFFSET] + p[base * 4 + Y_OFFSET]
+    for k in base..i {
+        x -= p[k * 4 + X_ADVANCE]
+        y -= p[k * 4 + Y_ADVANCE]
+    }
+    p[i * 4 + X_OFFSET] = x
+    p[i * 4 + Y_OFFSET] = y
+}
+
+/// Positions a run that `shape_substitute` left in `g`, left to right. `p` holds four numbers per
+/// glyph and comes with the advances filled in; `r` holds the font's variation, if any.
+@export("shape_position")
+@overflow(wrap)
+pub fn shape_position(
+    t: [u8], mut g: [u32], mut p: [f64], lookups: [u32], r: [f64], table: u32, gdef: u32, count: u32,
+) {
+    let s: Shape = open(t, table.to_u64(), gdef.to_u64(), count.to_u64(), count.to_u64(), true)
+    apply_all(t, mut g, mut p, r, mut s, lookups)
+    for i in 0..s.count {
+        if g[i * STRIDE + KIND] & MARK != 0 {
+            p[i * 4 + X_ADVANCE] = 0.0
+            p[i * 4 + Y_ADVANCE] = 0.0
+        }
+    }
+    for i in 0..s.count { settle_cursive(mut g, mut p, i) }
+    for i in 0..s.count { settle_mark(g, mut p, i) }
+}

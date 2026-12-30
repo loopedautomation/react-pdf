@@ -1,0 +1,142 @@
+// PNG images with transparency: decodes them, and parts colours from alpha.
+// Copyright (c) Devon Govett. MIT licensed; see NOTICE.md.
+namespace textcore
+
+/// The neighbour that is closest to left + up - corner.
+priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
+    let a: i32 = up - corner
+    let b: i32 = left - corner
+    let c: i32 = a + b
+    if a < 0 { a = 0 - a }
+    if b < 0 { b = 0 - b }
+    if c < 0 { c = 0 - c }
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+priv fn gap(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.max(std.simd.u8x16.sat_sub(a, b), std.simd.u8x16.sat_sub(b, a))
+}
+
+/// Undoes the Paeth filter a pixel at a time, of up to 8 bytes. Returns how far it got: it stops
+/// where 16 bytes from a pixel on are not all in `p`.
+priv fn unfilter_pixels(mut p: [u8], at: u64, above: u64, row: u64, pixel: u64) -> u64 {
+    let lanes: [u8; 16] = [0; 16]
+    for i in 0..pixel { lanes[i] = 255 }
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let ours: simd<bool, 16> = std.simd.u8x16.from_array(lanes) > zero
+    let left: simd<u8, 16> = zero
+    let corner: simd<u8, 16> = zero
+    let i: u64 = 0
+    while i < row && at + i + 16 <= p.len() {
+        let up: simd<u8, 16> = std.simd.u8x16.load(p, above + i)
+        let value: simd<u8, 16> = std.simd.u8x16.load(p, at + i)
+        let a: simd<u8, 16> = gap(up, corner)
+        let b: simd<u8, 16> = gap(left, corner)
+        // Both on the same side of the corner add up, until 255 at least
+        let apart: simd<bool, 16> = (up > corner) == (left > corner)
+        let c: simd<u8, 16> = std.simd.u8x16.select(apart, std.simd.u8x16.sat_add(a, b), gap(a, b))
+        let other: simd<u8, 16> = std.simd.u8x16.select(b <= c, up, corner)
+        let closest: simd<u8, 16> = std.simd.u8x16.select(a <= std.simd.u8x16.min(b, c), left, other)
+        left = std.simd.u8x16.wrapping_add(value, closest)
+        corner = up
+        std.simd.u8x16.store(std.simd.u8x16.select(ours, left, value), mut p, at + i)
+        i += pixel
+    }
+    if i < row { i } else { row }
+}
+
+/// Undoes the filter of the row at `at`, given the row above it at `above`. The first row has none.
+priv fn unfilter(mut p: [u8], filter: u8, at: u64, above: u64, first: bool, row: u64, pixel: u64) {
+    match filter {
+        1 => {
+            for i in pixel..row { p[at + i] = p[at + i].wrapping_add(p[at + i - pixel]) }
+        }
+        2 => {
+            if first { return }
+            for i in 0..row { p[at + i] = p[at + i].wrapping_add(p[above + i]) }
+        }
+        3 => {
+            for i in 0..pixel {
+                let up: u32 = if first { 0 } else { p[above + i].to_u32() }
+                p[at + i] = p[at + i].wrapping_add((up / 2).to_u8())
+            }
+            for i in pixel..row {
+                let up: u32 = if first { 0 } else { p[above + i].to_u32() }
+                p[at + i] = p[at + i].wrapping_add(((p[at + i - pixel].to_u32() + up) / 2).to_u8())
+            }
+        }
+        4 => {
+            // Without a row above, the closest is always the one on the left.
+            if first {
+                for i in pixel..row { p[at + i] = p[at + i].wrapping_add(p[at + i - pixel]) }
+                return
+            }
+            let start: u64 = if pixel < 3 { 0 } else { unfilter_pixels(mut p, at, above, row, pixel) }
+            for k in 0..pixel {
+                let left: i32 = if start == 0 { 0 } else { p[at + start + k - pixel].to_i32() }
+                let corner: i32 = if start == 0 { 0 } else { p[above + start + k - pixel].to_i32() }
+                let i: u64 = start + k
+                while i < row {
+                    let up: i32 = p[above + i].to_i32()
+                    let value: u8 = p[at + i].wrapping_add(paeth(left, up, corner).to_u8())
+                    p[at + i] = value
+                    left = value.to_i32()
+                    corner = up
+                    i += pixel
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decodes the image data of a PNG that is not interlaced and has 8 or 16 bits per channel.
+/// With `colours`, each pixel is that many channels and an alpha: `out` gets the high bytes of
+/// the first, and `alpha` those of the last. Without, each is a byte to look up in `table`.
+/// `room` is for the decompressed data, and just as large. Returns 0 to leave the image to JavaScript.
+@export("text_image")
+pub fn text_image(
+    input: [u8], table: [u8], mut room: [u8], mut out: [u8], mut alpha: [u8], width: u32, height: u32, colours: u32, bytes: u32,
+) -> u32 {
+    let columns: u64 = width.to_u64()
+    let rows: u64 = height.to_u64()
+    let channels: u64 = colours.to_u64()
+    let deep: u64 = bytes.to_u64()
+    let pixel: u64 = if channels == 0 { 1 } else { (channels + 1) * deep }
+    let row: u64 = columns * pixel
+    let total: u64 = (row + 1) * rows
+    if room.len() != total || !inflate(input, mut room) { return 0 }
+
+    let to: u64 = 0
+    for y in 0..rows {
+        let at: u64 = y * (row + 1) + 1
+        let filter: u8 = room[at - 1]
+        if filter > 4 { return 0 }
+        let above: u64 = if y == 0 { 0 } else { at - row - 1 }
+        unfilter(mut room, filter, at, above, y == 0, row, pixel)
+
+        let first: u64 = y * columns
+        if channels == 0 {
+            for x in 0..columns { alpha[first + x] = table[room[at + x].to_u64()] }
+        } else if channels == 3 && deep == 1 {
+            for x in 0..columns {
+                let from: u64 = at + x * 4
+                out[to] = room[from]
+                out[to + 1] = room[from + 1]
+                out[to + 2] = room[from + 2]
+                alpha[first + x] = room[from + 3]
+                to += 3
+            }
+        } else {
+            for x in 0..columns {
+                let from: u64 = at + x * pixel
+                for c in 0..channels {
+                    out[to] = room[from + c * deep]
+                    to += 1
+                }
+                alpha[first + x] = room[from + channels * deep]
+            }
+        }
+    }
+    1
+}

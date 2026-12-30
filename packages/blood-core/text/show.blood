@@ -1,0 +1,149 @@
+// PDF text: writes the operators that show a run of glyphs.
+// Copyright (c) Devon Govett and Diego Muracciole. MIT licensed; see NOTICE.md.
+namespace textcore
+
+/// Numbers from here on do not print as plain decimals, or not exactly.
+const LARGEST: f64 = 1_000_000_000_000_000.0
+
+/// The bytes written so far. `failed` is set by a number that has to be left to JavaScript.
+@derive(Copy)
+struct Writer { length: u64, failed: bool }
+
+priv fn put(mut o: [u8], mut w: Writer, byte: u8) {
+    o[w.length] = byte
+    w.length += 1
+}
+
+/// Writes a number the way pdfkit does: with up to six decimals.
+priv fn put_number(mut o: [u8], mut w: Writer, n: f64) {
+    let scaled: f64 = n * 1000000.0
+    if !(scaled > -LARGEST && scaled < LARGEST) {
+        w.failed = true
+        return
+    }
+    // Rounds halves up, like Math.round.
+    let whole: i64 = scaled.to_i64()
+    if whole.to_f64() > scaled { whole -= 1 }
+    if scaled - whole.to_f64() >= 0.5 { whole += 1 }
+    if whole < 0 {
+        put(mut o, mut w, 45)
+        whole = 0 - whole
+    }
+    let value: u64 = whole.to_u64()
+    let units: u64 = value / 1000000
+    let decimals: u64 = value % 1000000
+    let scale: u64 = 1
+    while units / scale >= 10 { scale *= 10 }
+    while scale > 0 {
+        put(mut o, mut w, (48 + units / scale % 10).to_u8())
+        scale /= 10
+    }
+    if decimals == 0 { return }
+    put(mut o, mut w, 46)
+    scale = 100000
+    while decimals > 0 {
+        put(mut o, mut w, (48 + decimals / scale).to_u8())
+        decimals %= scale
+        scale /= 10
+    }
+}
+
+/// Writes `1 0 0 1 x y Tm`.
+priv fn put_place(mut o: [u8], mut w: Writer, x: f64, y: f64) {
+    put(mut o, mut w, 49)
+    put(mut o, mut w, 32)
+    put(mut o, mut w, 48)
+    put(mut o, mut w, 32)
+    put(mut o, mut w, 48)
+    put(mut o, mut w, 32)
+    put(mut o, mut w, 49)
+    put(mut o, mut w, 32)
+    put_number(mut o, mut w, x)
+    put(mut o, mut w, 32)
+    put_number(mut o, mut w, y)
+    put(mut o, mut w, 32)
+    put(mut o, mut w, 84)
+    put(mut o, mut w, 109)
+    put(mut o, mut w, 10)
+}
+
+/// Writes glyphs `from` up to `to` as `<codes> kern`, opening the array first if needed.
+priv fn put_segment(
+    mut o: [u8], mut w: Writer, codes: [u32], p: [f64], from: u64, to: u64, digits: u64, opened: bool,
+    scale: f64, width_scale: f64,
+) {
+    put(mut o, mut w, if opened { 32 } else { 91 })
+    put(mut o, mut w, 60)
+    for i in from..to {
+        let shift: u64 = digits * 4
+        while shift > 0 {
+            shift -= 4
+            let digit: u64 = (codes[i].to_u64() >> shift) & 15
+            put(mut o, mut w, (if digit < 10 { 48 + digit } else { 87 + digit }).to_u8())
+        }
+    }
+    put(mut o, mut w, 62)
+    put(mut o, mut w, 32)
+    let at: u64 = (to - 1) * 4
+    put_number(mut o, mut w, -(p[at] * scale - p[at + 3] * width_scale))
+}
+
+priv fn put_end(mut o: [u8], mut w: Writer) {
+    put(mut o, mut w, 93)
+    put(mut o, mut w, 32)
+    put(mut o, mut w, 84)
+    put(mut o, mut w, 74)
+    put(mut o, mut w, 10)
+}
+
+/// Writes the operators that show a run at `x`, `y`, one to a line. `codes` holds what stands for
+/// each glyph in the font, in `digits` hexadecimal digits; `p` its advance, offsets and own width.
+/// Returns how many bytes there are, or 0 when a number cannot be written here.
+@export("text_show")
+pub fn text_show(
+    codes: [u32], p: [f64], mut o: [u8], digits: u32, x: f64, y: f64, scale: f64, width_scale: f64, size: f64,
+) -> u32 {
+    let w: Writer = Writer { length: 0, failed: false }
+    let count: u64 = codes.len()
+    let shown: u64 = digits.to_u64()
+    let pen: f64 = x
+    let last: u64 = 0
+    let opened: bool = false
+    let moved: bool = false
+    for i in 0..count {
+        let at: u64 = i * 4
+        let dx: f64 = p[at + 1]
+        let dy: f64 = p[at + 2]
+        let advance: f64 = p[at] * scale
+        if dx != 0.0 || dy != 0.0 {
+            if last < i {
+                put_segment(mut o, mut w, codes, p, last, i, shown, opened, scale, width_scale)
+                opened = true
+            }
+            if opened { put_end(mut o, mut w) }
+            put_place(mut o, mut w, pen + dx * size, y + dy * size)
+            put_segment(mut o, mut w, codes, p, i, i + 1, shown, false, scale, width_scale)
+            put_end(mut o, mut w)
+            opened = false
+            last = i + 1
+            moved = true
+        } else {
+            if moved {
+                put_place(mut o, mut w, pen, y)
+                moved = false
+            }
+            if advance - p[at + 3] * width_scale != 0.0 {
+                put_segment(mut o, mut w, codes, p, last, i + 1, shown, opened, scale, width_scale)
+                opened = true
+                last = i + 1
+            }
+        }
+        pen = pen + advance * size
+    }
+    if last < count {
+        put_segment(mut o, mut w, codes, p, last, count, shown, opened, scale, width_scale)
+        opened = true
+    }
+    if opened { put_end(mut o, mut w) }
+    if w.failed { 0 } else { w.length.to_u32() }
+}

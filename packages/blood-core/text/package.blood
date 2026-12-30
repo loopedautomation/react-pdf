@@ -1,0 +1,8 @@
+Package {
+    name: "textcore"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["text_break", "text_justify", "text_levels", "text_show", "text_path", "text_image", "text_style", "text_cube", "text_sin", "text_cos", "text_atan2"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}
