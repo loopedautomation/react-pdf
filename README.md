@@ -128,5 +128,5 @@ To support them, see [the original project](https://github.com/diegomura/react-p
 ## License
 
 MIT © [Diego Muracciole](https://github.com/diegomura). See [LICENSE](./LICENSE),
-and [NOTICE.md](./packages/react-pdf-blood/NOTICE.md) for the projects the
+and [NOTICE.md](./packages/blood-core/NOTICE.md) for the projects the
 WebAssembly is ported from.
