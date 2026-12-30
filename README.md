@@ -23,16 +23,48 @@
 ## About this fork
 
 This is a fork of [diegomura/react-pdf](https://github.com/diegomura/react-pdf),
-published as `@loopedautomation/react-pdf`. It is a drop-in replacement for
-`@react-pdf/renderer` 4.9.2: the components, the API and the types are the same.
-Layout, most text shaping, line breaking and PNG decoding run in WebAssembly
-written in [Blood](https://github.com/anomalyco/blood), which makes rendering
-faster. The rest is the original's JavaScript.
+based on its `@react-pdf/renderer` 4.9.2 release and published as
+`@loopedautomation/react-pdf`. It is a drop-in replacement: the components, the
+API and the types are the same, and the version number is that of the release it
+matches. It is not affiliated with the original project. For the documentation
+and ways to support the original's authors, go to
+[react-pdf.org](https://react-pdf.org).
 
-See [the package's README](./packages/react-pdf-blood/README.md) for what runs
-where and how it differs from the original. It is not affiliated with the
-original project. For the original, its documentation and ways to support its
-authors, go to [react-pdf.org](https://react-pdf.org).
+What differs is speed. Flexbox layout, most text shaping, line breaking and PNG
+decoding run in WebAssembly written in
+[Blood](https://github.com/anomalyco/blood). The rest is the original's
+JavaScript, which also takes over for text the WebAssembly does not handle. See
+[the package's README](./packages/react-pdf-blood/README.md) for the details.
+
+| Folder | What it holds |
+| --- | --- |
+| `packages/blood-core` | The Blood sources, the compiled WebAssembly and its TypeScript wrappers |
+| `packages/react-pdf-blood` | The published package, which bundles everything |
+| other `packages/*` | The original's packages, some changed to call `blood-core` |
+
+### Keeping up with the original
+
+`main` holds this fork; `master` is the original's branch as it was forked. To
+move to a new release of the original:
+
+1. Fetch its tags and merge the release into a branch off `main`:
+
+   ```sh
+   git remote add upstream https://github.com/diegomura/react-pdf.git
+   git fetch upstream --tags
+   git merge "@react-pdf/renderer@<version>"
+   ```
+
+2. Where the release changed something that also exists in Blood, port the
+   change, then rebuild the WebAssembly with
+   `node packages/blood-core/scripts/buildWasm.mjs`. This needs Blood 0.0.28,
+   Clang 16 or later and `wasm-ld`. The output is checked in, so nothing else
+   needs them.
+3. Run `yarn build`, `yarn test`, `yarn typecheck` and `yarn lint`.
+4. Render the same documents with this package and with the official release, and
+   compare the PDFs. Apart from dates and IDs they should be identical.
+5. Set the version in `packages/react-pdf-blood/package.json`, and the version
+   named in both READMEs, to that of the release.
 
 ## Lost?
 
