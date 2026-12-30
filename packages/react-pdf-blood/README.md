@@ -1,8 +1,17 @@
 # @loopedautomation/react-pdf
 
 A drop-in replacement for [`@react-pdf/renderer`](https://github.com/diegomura/react-pdf)
-4.9.2 that renders faster. It is a fork: the components, the API, the types and
-the PDFs are those of 4.9.2. These parts run in WebAssembly written in
+4.9.2 that renders faster.
+
+> **This is a machined fork.** All credit for react-pdf goes to
+> [Diego Muracciole](https://github.com/diegomura) and the contributors of the
+> original project, [diegomura/react-pdf](https://github.com/diegomura/react-pdf).
+> They designed and wrote the library. The changes here, a port of its slowest
+> parts to Blood, were written by AI. This package is not affiliated with the
+> original project.
+
+The components, the API, the types and the PDFs are those of 4.9.2. These parts
+run in WebAssembly written in
 [Blood](https://github.com/anomalyco/blood):
 
 - flexbox layout

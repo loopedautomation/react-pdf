@@ -3,14 +3,19 @@
 React renderer for creating PDF files on the browser and server. A faster,
 drop-in replacement for `@react-pdf/renderer`.
 
+> **This is a machined fork.** All credit for react-pdf goes to
+> [Diego Muracciole](https://github.com/diegomura) and the contributors of the
+> original project, [diegomura/react-pdf](https://github.com/diegomura/react-pdf).
+> They designed and wrote the library. The changes here, a port of its slowest
+> parts to Blood, were written by AI.
+
 ## About this fork
 
-This is a fork of [diegomura/react-pdf](https://github.com/diegomura/react-pdf),
-based on its `@react-pdf/renderer` 4.9.2 release and published as
-`@loopedautomation/react-pdf`. It is a drop-in replacement: the components, the
-API and the types are the same, and the version number is that of the release it
-matches. It is not affiliated with the original project, whose documentation at
-[react-pdf.org](https://react-pdf.org) applies here too.
+It is based on the original's `@react-pdf/renderer` 4.9.2 release and published
+as `@loopedautomation/react-pdf`. It is a drop-in replacement: the components,
+the API and the types are the same, and the version number is that of the release
+it matches. It is not affiliated with the original project, whose documentation
+at [react-pdf.org](https://react-pdf.org) applies here too.
 
 What differs is speed. Flexbox layout, most text shaping, line breaking and PNG
 decoding run in WebAssembly written in
@@ -121,9 +126,11 @@ ReactPDF.render(<MyDocument />, `${__dirname}/example.pdf`);
 
 ## Credits
 
-react-pdf was created by [Diego Muracciole](https://github.com/diegomura) and is
-the work of [its contributors](https://github.com/diegomura/react-pdf/graphs/contributors).
-To support them, see [the original project](https://github.com/diegomura/react-pdf).
+All credit goes to the original project,
+[diegomura/react-pdf](https://github.com/diegomura/react-pdf), created by
+[Diego Muracciole](https://github.com/diegomura) and built by
+[its contributors](https://github.com/diegomura/react-pdf/graphs/contributors).
+If this package is useful to you, please support them.
 
 ## License
 
